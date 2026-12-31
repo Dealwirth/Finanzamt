@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="favicon.png">
+<title>BloodCraft — block showcase</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  #hud { display: none; }
+  #loading .panel h1 { font-size: 28px; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud" class="hidden"><div id="crosshair"></div><div id="debug"></div><div id="toast"></div><div id="hotbar"></div><div id="hint"></div></div>
+<div id="loading"><div class="panel"><h1>showcase</h1><p class="sub">one of every block</p><div class="bar"><div id="barfill"></div></div><p id="loadmsg">booting…</p><p class="tiny" id="loadsub"></p></div></div>
+<div id="pause" class="hidden"><div class="panel"><h1>BloodCraft</h1><button id="play">play</button></div></div>
+<script src="game.js"></script>
+<script>
+// After boot, swap the generated world for the block showcase arena.
+(async () => {
+  while (!window.BC || !window.BC.ready) await new Promise(r => setTimeout(r, 60));
+  const s = new URLSearchParams(location.search);
+  const api = window.BC.raw();
+  api.blood_demo(window.BC.handle());
+  api.blood_look(window.BC.handle(), Number(s.get('yaw') || Math.PI), Number(s.get('pitch') || -0.18));
+  if (s.get('time')) api.blood_set_time(window.BC.handle(), Number(s.get('time')));
+  window.BC.hideUi(true);
+})();
+</script>
+</body>
+</html>
