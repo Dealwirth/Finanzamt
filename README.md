@@ -6,10 +6,21 @@ Engine ist in [Blood](https://blood-lang.org/) geschrieben** und wird nach
 dünner Host: es lädt die Texturen hoch, reicht Eingaben weiter und zeichnet die
 Dreiecke, die Blood ihm gibt.
 
+**Direkt spielen: https://dealwirth.github.io/Finanzamt/**
+(Blockbühne: https://dealwirth.github.io/Finanzamt/showcase.html)
+
+Lokal geht es genauso ohne Build:
+
 ```bash
-# fertig gebaut, direkt ansehen:
 python3 -m http.server 12000 --directory web
 # -> http://localhost:12000/index.html
+```
+
+Die Seite wird aus dem Branch `gh-pages` ausgeliefert. Nach Änderungen an
+`web/` neu veröffentlichen:
+
+```bash
+git subtree push --prefix web origin gh-pages
 ```
 
 ## Steuerung
