@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<link rel="icon" type="image/png" href="favicon.png">
+<title>BloodCraft — a voxel world in Blood</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<!-- In-world overlay -->
+<div id="hud" class="hidden">
+  <div id="crosshair"></div>
+  <div id="debug"></div>
+  <div id="toast"></div>
+  <div id="hotbar"></div>
+  <div id="hint">Click to play · WASD move · Space jump · Shift sprint · F fly · 1-9 blocks · Wheel select</div>
+</div>
+
+<!-- Loading -->
+<div id="loading">
+  <div class="panel">
+    <h1>BloodCraft</h1>
+    <p class="sub">a voxel world written in <b>Blood</b> · compiled to WebAssembly</p>
+    <div class="bar"><div id="barfill"></div></div>
+    <p id="loadmsg">booting…</p>
+    <p class="tiny" id="loadsub"></p>
+  </div>
+</div>
+
+<!-- Pause / start -->
+<div id="pause" class="hidden">
+  <div class="panel">
+    <h1>BloodCraft</h1>
+    <p class="sub">a Minecraft-like voxel world, 100% Blood on the logic side</p>
+    <div class="grid">
+      <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>walk</span></div>
+      <div><kbd>Space</kbd><span>jump / swim up</span></div>
+      <div><kbd>Shift</kbd><span>sprint</span></div>
+      <div><kbd>C</kbd><span>sink (flying)</span></div>
+      <div><kbd>F</kbd><span>toggle flight</span></div>
+      <div><kbd>1</kbd>–<kbd>9</kbd><span>select block</span></div>
+      <div><kbd>LMB</kbd><span>mine (hold)</span></div>
+      <div><kbd>RMB</kbd><span>place block</span></div>
+      <div><kbd>Wheel</kbd><span>cycle blocks</span></div>
+      <div><kbd>R</kbd><span>respawn on surface</span></div>
+      <div><kbd>T</kbd><span>cycle time of day</span></div>
+      <div><kbd>+</kbd>/<kbd>−</kbd><span>view distance</span></div>
+      <div><kbd>F3</kbd><span>debug overlay</span></div>
+      <div><kbd>F5</kbd><span>save world</span></div>
+      <div><kbd>Esc</kbd><span>release mouse</span></div>
+    </div>
+    <button id="play">Click to play</button>
+    <p class="tiny">seeded world · procedural textures · greedy meshing · flood-filled light</p>
+  </div>
+</div>
+
+<script src="game.js"></script>
+</body>
+</html>

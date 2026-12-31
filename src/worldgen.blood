@@ -1,0 +1,498 @@
+/// Terrain generation: continents, erosion, ridged mountains, 3D cave systems,
+/// ore veins, lakes, beaches, biomes and vegetation. Deterministic per seed.
+namespace bc.worldgen
+
+pub const B_OCEAN: u8 = 0
+pub const B_BEACH: u8 = 1
+pub const B_PLAINS: u8 = 2
+pub const B_FOREST: u8 = 3
+pub const B_BIRCH: u8 = 4
+pub const B_TAIGA: u8 = 5
+pub const B_DESERT: u8 = 6
+pub const B_MOUNTAIN: u8 = 7
+pub const B_SNOW: u8 = 8
+
+pub fn biome_name(b: u8) -> str {
+    match b {
+        B_OCEAN => "ocean",
+        B_BEACH => "beach",
+        B_PLAINS => "plains",
+        B_FOREST => "forest",
+        B_BIRCH => "birch_forest",
+        B_TAIGA => "taiga",
+        B_DESERT => "desert",
+        B_MOUNTAIN => "mountains",
+        B_SNOW => "snowy_tundra",
+        _ => "plains",
+    }
+}
+
+pub struct Column {
+    pub height: i32
+    pub biome: u8
+    pub temp: f32
+    pub humid: f32
+    pub mountain: f32
+}
+
+/// Sample the continent/erosion/peak stack for one world column.
+pub fn sample(seed: u32, x: i32, z: i32) -> Column {
+    let fx: f32 = x.to_f32()
+    let fz: f32 = z.to_f32()
+    let cont: f32 = bc.noise.fbm2(fx * 0.0013, fz * 0.0013, seed, 3)
+    let ero: f32 = bc.noise.fbm2(fx * 0.0026 + 31.7, fz * 0.0026 - 11.3, seed ^ 0x51ab, 3)
+    let rid: f32 = bc.noise.ridged2(fx * 0.0042, fz * 0.0042, seed ^ 0x9e37, 4)
+    let det: f32 = bc.noise.fbm2(fx * 0.021, fz * 0.021, seed ^ 0x1d2f, 3)
+    let temp: f32 = bc.noise.fbm2(fx * 0.0009 + 77.0, fz * 0.0009, seed ^ 0x7777, 2)
+    let humid: f32 = bc.noise.fbm2(fx * 0.0011 - 53.0, fz * 0.0011 + 19.0, seed ^ 0x3333, 2)
+
+    // Continent shapes the coastline: positive is land, negative is ocean.
+    let landness: f32 = bc.math.clamp(cont * 1.9 + 0.12, -1.0, 1.0)
+    let land_mask: f32 = bc.math.clamp(landness * 3.0 + 0.4, 0.0, 1.0)
+    // Mountains only grow on land and where erosion is low.
+    let mtn: f32 = bc.math.clamp(rid * 1.35 - 0.28, 0.0, 1.0)
+        * bc.math.clamp(-ero * 2.2 + 0.55, 0.0, 1.0) * land_mask
+
+    let h: f32 = 62.0
+        + landness * 9.0
+        + ero * 7.0
+        + mtn * mtn * 52.0
+        + det * 2.6
+
+    let hi: i32 = h.to_i32()
+    let height: i32 = bc.math.clamp_i(hi, 4, 126)
+
+    let biome: u8 = if height < bc.chunk.SEA_LEVEL - 2 {
+        B_OCEAN
+    } else if height <= bc.chunk.SEA_LEVEL + 1 {
+        B_BEACH
+    } else if height > 104 {
+        if temp < 0.1 { B_SNOW } else { B_MOUNTAIN }
+    } else if temp < -0.42 {
+        B_SNOW
+    } else if temp < -0.18 {
+        B_TAIGA
+    } else if temp > 0.38 && humid < 0.05 {
+        B_DESERT
+    } else if humid > 0.30 {
+        if temp > 0.12 { B_FOREST } else { B_BIRCH }
+    } else {
+        B_PLAINS
+    }
+
+    Column { height, biome, temp, humid, mountain: mtn }
+}
+
+fn surface_for(biome: u8) -> u8 {
+    match biome {
+        B_OCEAN => bc.blocks.SAND,
+        B_BEACH => bc.blocks.SAND,
+        B_DESERT => bc.blocks.SAND,
+        B_SNOW => bc.blocks.SNOW_GRASS,
+        B_MOUNTAIN => bc.blocks.STONE,
+        B_TAIGA => bc.blocks.GRASS,
+        _ => bc.blocks.GRASS,
+    }
+}
+
+fn sub_surface_for(biome: u8) -> u8 {
+    match biome {
+        B_DESERT => bc.blocks.SANDSTONE,
+        B_OCEAN => bc.blocks.SAND,
+        B_MOUNTAIN => bc.blocks.STONE,
+        _ => bc.blocks.DIRT,
+    }
+}
+
+/// Is this cell carved out by a cave system?
+@overflow(wrap)
+fn is_cave(seed: u32, x: i32, y: i32, z: i32) -> bool {
+    if y < 2 { return false }
+    let fy: f32 = y.to_f32()
+    let fx: f32 = x.to_f32()
+    let fz: f32 = z.to_f32()
+    // Two spaghetti fields: tunnels exist where both are near zero.
+    let n1: f32 = bc.noise.perlin3(fx * 0.016, fy * 0.032, fz * 0.016, seed ^ 0x2b1d)
+    let n2: f32 = bc.noise.perlin3(fx * 0.016 + 41.0, fy * 0.032, fz * 0.016 - 17.0, seed ^ 0x7c3a)
+    if n1 * n1 + n2 * n2 < 0.0022 { return true }
+    // Large cheese caverns deeper down.
+    if y < 44 {
+        let ch: f32 = bc.noise.fbm3(fx * 0.011, fy * 0.026, fz * 0.011, seed ^ 0x5eed, 2)
+        if ch > 0.46 { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+fn ore_at(seed: u32, x: i32, y: i32, z: i32) -> u8 {
+    let h: u32 = bc.noise.hash3(x, y, z, seed ^ 0x0e5)
+    let r: f32 = bc.noise.unit01(h)
+    if y < 16 && r < 0.0016 { return bc.blocks.DIAMOND_ORE }
+    if y < 34 && r < 0.0040 { return bc.blocks.GOLD_ORE }
+    if y < 64 && r < 0.0105 { return bc.blocks.IRON_ORE }
+    if y < 96 && r < 0.0225 { return bc.blocks.COAL_ORE }
+    bc.blocks.AIR
+}
+
+/// Generate the raw terrain of one chunk (no vegetation, no lighting).
+pub fn generate(seed: u32, cx: i32, cz: i32) -> bc.chunk.Chunk {
+    let c: bc.chunk.Chunk = bc.chunk.Chunk.new(cx, cz)
+    let base_x: i32 = cx * 16
+    let base_z: i32 = cz * 16
+    let biome_counts: [u32; 9] = [0; 9]
+
+    let lx: i32 = 0
+    while lx < 16 {
+        let lz: i32 = 0
+        while lz < 16 {
+            let wx: i32 = base_x + lx
+            let wz: i32 = base_z + lz
+            let col: Column = sample(seed, wx, wz)
+            let top: u8 = surface_for(col.biome)
+            let sub: u8 = sub_surface_for(col.biome)
+            biome_counts[col.biome.to_u64()] += 1
+            let h: i32 = col.height
+            let y: i32 = 0
+            while y <= h {
+                let id: u8 = bc.blocks.STONE
+                if y == 0 || (y <= 2 && bc.noise.unit01(bc.noise.hash3(wx, y, wz, seed ^ 0xbed)) < 0.55) {
+                    id = bc.blocks.BEDROCK
+                } else if y == h {
+                    id = if h <= bc.chunk.SEA_LEVEL + 1 && col.biome == B_OCEAN {
+                        bc.blocks.SAND
+                    } else if col.biome == B_MOUNTAIN && y > 96 {
+                        if y > 112 { bc.blocks.SNOW_BLOCK } else { bc.blocks.STONE }
+                    } else {
+                        top
+                    }
+                } else if y >= h - 3 {
+                    id = if col.biome == B_OCEAN { bc.blocks.SAND } else { sub }
+                } else {
+                    let o: u8 = ore_at(seed, wx, y, wz)
+                    if o != bc.blocks.AIR { id = o }
+                }
+                // Caves cut through everything except bedrock.
+                if id != bc.blocks.BEDROCK && y > 1 && is_cave(seed, wx, y, wz) {
+                    if y < h - 3 || y < bc.chunk.SEA_LEVEL - 6 {
+                        id = bc.blocks.AIR
+                    }
+                }
+                c.blocks[bc.chunk.idx(lx.to_u32(), y.to_u32(), lz.to_u32())] = id
+                y += 1
+            }
+            // Water column above the terrain.
+            let wy: i32 = h + 1
+            while wy <= bc.chunk.SEA_LEVEL {
+                let idx: u64 = bc.chunk.idx(lx.to_u32(), wy.to_u32(), lz.to_u32())
+                if c.blocks[idx] == bc.blocks.AIR {
+                    c.blocks[idx] = bc.blocks.WATER
+                }
+                wy += 1
+            }
+            // Lava pools deep underground.
+            let ly: i32 = 2
+            while ly < 11 {
+                let idx: u64 = bc.chunk.idx(lx.to_u32(), ly.to_u32(), lz.to_u32())
+                if c.blocks[idx] == bc.blocks.AIR {
+                    c.blocks[idx] = bc.blocks.LAVA
+                }
+                ly += 1
+            }
+            lz += 1
+        }
+        lx += 1
+    }
+
+    // Dominant biome drives the chunk tint.
+    let best: u32 = 0
+    let best_i: u8 = B_PLAINS
+    let b: u64 = 0
+    while b < 9 {
+        if biome_counts[b] > best {
+            best = biome_counts[b]
+            best_i = b.to_u8()
+        }
+        b += 1
+    }
+    c.biome = best_i
+    c.state = bc.chunk.ST_TERRAIN
+    c.recompute_height()
+    c
+}
+
+// ── vegetation ────────────────────────────────────────────────────────────────
+
+fn place_log(mut w: bc.chunk.World, x: i32, y: i32, z: i32, id: u8) -> bool {
+    let cur: u8 = w.get(x, y, z)
+    if cur == bc.blocks.AIR || bc.blocks.is_plant(cur) || bc.blocks.is_liquid(cur) {
+        w.set(x, y, z, id)
+        return true
+    }
+    false
+}
+
+fn place_leaf(mut w: bc.chunk.World, x: i32, y: i32, z: i32, id: u8) {
+    if w.get(x, y, z) == bc.blocks.AIR { w.set(x, y, z, id) }
+}
+
+fn oak(mut w: bc.chunk.World, x: i32, y: i32, z: i32, h: i32, log: u8, leaf: u8) {
+    let i: i32 = 0
+    while i < h {
+        let _ = place_log(mut w, x, y + i, z, log)
+        i += 1
+    }
+    let top: i32 = y + h
+    // Leaf blob: two wide layers, then a small cap.
+    let dy: i32 = -2
+    while dy <= 1 {
+        let r: i32 = if dy >= 0 { 1 } else { 2 }
+        let dx: i32 = -r
+        while dx <= r {
+            let dz: i32 = -r
+            while dz <= r {
+                if dx * dx + dz * dz <= r * r + 1 {
+                    place_leaf(mut w, x + dx, top + dy, z + dz, leaf)
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+    place_leaf(mut w, x, top + 2, z, leaf)
+}
+
+fn spruce(mut w: bc.chunk.World, x: i32, y: i32, z: i32, h: i32) {
+    let i: i32 = 0
+    while i < h {
+        let _ = place_log(mut w, x, y + i, z, bc.blocks.LOG_SPRUCE)
+        i += 1
+    }
+    let top: i32 = y + h
+    let layer: i32 = 0
+    while layer <= h - 2 {
+        let yy: i32 = top - layer
+        let r: i32 = if layer == 0 { 0 } else if layer % 3 == 0 { 2 } else { 1 }
+        let dx: i32 = -r
+        while dx <= r {
+            let dz: i32 = -r
+            while dz <= r {
+                if dx.abs() + dz.abs() <= r + 1 {
+                    place_leaf(mut w, x + dx, yy, z + dz, bc.blocks.LEAVES_SPRUCE)
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+        layer += 1
+    }
+    place_leaf(mut w, x, top + 1, z, bc.blocks.LEAVES_SPRUCE)
+}
+
+fn cactus(mut w: bc.chunk.World, x: i32, y: i32, z: i32, h: i32) {
+    let i: i32 = 0
+    while i < h {
+        let _ = place_log(mut w, x, y + i, z, bc.blocks.CACTUS)
+        i += 1
+    }
+}
+
+/// Second pass: trees and plants. Requires the 3x3 neighbourhood to exist so
+/// trunks near a border can write into the neighbour chunk.
+@overflow(wrap)
+pub fn populate(mut w: bc.chunk.World, ci: i32) {
+    let cx: i32 = w.chunks[ci.to_u64()].cx
+    let cz: i32 = w.chunks[ci.to_u64()].cz
+    let seed: u32 = w.seed
+    let lx: i32 = 0
+    while lx < 16 {
+        let lz: i32 = 0
+        while lz < 16 {
+            let wx: i32 = cx * 16 + lx
+            let wz: i32 = cz * 16 + lz
+            let h: i32 = w.height(wx, wz)
+            if h > bc.chunk.SEA_LEVEL {
+                let ground: u8 = w.get(wx, h, wz)
+                let above: i32 = h + 1
+                let hash: u32 = bc.noise.hash2(wx, wz, seed ^ 0x7ee5)
+                let r: f32 = bc.noise.unit01(hash)
+                let col: Column = sample(seed, wx, wz)
+                let biome: u8 = col.biome
+                let tree_chance: f32 = match biome {
+                    B_FOREST => 0.085,
+                    B_BIRCH => 0.075,
+                    B_TAIGA => 0.055,
+                    B_PLAINS => 0.012,
+                    B_SNOW => 0.02,
+                    B_DESERT => 0.02,
+                    _ => 0.0,
+                }
+                let can_grow: bool = ground == bc.blocks.GRASS
+                    || ground == bc.blocks.SNOW_GRASS
+                    || ground == bc.blocks.SAND
+                if can_grow && r < tree_chance && w.get(wx, above, wz) == bc.blocks.AIR {
+                    // Keep trees away from the very edge when possible.
+                    let hh: u32 = bc.noise.hash2(wx + 7, wz - 3, seed ^ 0x1234)
+                    let trunk: i32 = 4 + (bc.noise.unit01(hh) * 3.2).to_i32()
+                    if biome == B_DESERT {
+                        cactus(mut w, wx, above, wz, 2 + (bc.noise.unit01(hh) * 2.0).to_i32())
+                    } else if biome == B_TAIGA || biome == B_SNOW {
+                        spruce(mut w, wx, above, wz, trunk + 2)
+                    } else if biome == B_BIRCH {
+                        oak(mut w, wx, above, wz, trunk + 1, bc.blocks.LOG_BIRCH, bc.blocks.LEAVES_BIRCH)
+                    } else {
+                        oak(mut w, wx, above, wz, trunk, bc.blocks.LOG_OAK, bc.blocks.LEAVES_OAK)
+                    }
+                } else if ground == bc.blocks.GRASS && w.get(wx, above, wz) == bc.blocks.AIR {
+                    // Ground cover.
+                    let g: f32 = bc.noise.unit01(bc.noise.hash2(wx - 5, wz + 9, seed ^ 0x9a5))
+                    if biome == B_DESERT {
+                        if g < 0.004 { w.set(wx, above, wz, bc.blocks.DEAD_BUSH) }
+                    } else if biome == B_PLAINS || biome == B_FOREST || biome == B_BIRCH {
+                        if g < 0.11 {
+                            w.set(wx, above, wz, bc.blocks.TALL_GRASS)
+                        } else if g < 0.128 {
+                            w.set(wx, above, wz, bc.blocks.FLOWER_RED)
+                        } else if g < 0.142 {
+                            w.set(wx, above, wz, bc.blocks.FLOWER_YELLOW)
+                        }
+                    } else if biome == B_TAIGA || biome == B_SNOW {
+                        if g < 0.05 { w.set(wx, above, wz, bc.blocks.TALL_GRASS) }
+                    }
+                }
+            } else if h > 0 && h < bc.chunk.SEA_LEVEL {
+                // Seabed decoration: gravel and clay patches.
+                let ground: u8 = w.get(wx, h, wz)
+                if ground == bc.blocks.SAND {
+                    let g: f32 = bc.noise.unit01(bc.noise.hash2(wx, wz, seed ^ 0x4c1a))
+                    if g < 0.05 {
+                        w.set(wx, h, wz, bc.blocks.CLAY)
+                    } else if g < 0.12 {
+                        w.set(wx, h, wz, bc.blocks.GRAVEL)
+                    }
+                }
+            }
+            lz += 1
+        }
+        lx += 1
+    }
+    w.chunks[ci.to_u64()].state = bc.chunk.ST_POPULATED
+    w.chunks[ci.to_u64()].recompute_height()
+    w.chunks[ci.to_u64()].dirty = true
+}
+
+test "column heights stay in range and above bedrock" {
+    let s: i32 = 0
+    while s < 400 {
+        let x: i32 = s * 37 - 7000
+        let z: i32 = s * -53 + 3000
+        let c: Column = sample(987654, x, z)
+        assert c.height >= 4 && c.height <= 126
+        s += 1
+    }
+}
+
+test "generation is deterministic" {
+    let a: bc.chunk.Chunk = generate(4242, 3, -7)
+    let b: bc.chunk.Chunk = generate(4242, 3, -7)
+    let i: u64 = 0
+    let same: bool = true
+    while i < bc.chunk.BLOCKS.to_u64() {
+        if a.blocks[i] != b.blocks[i] { same = false }
+        i += 1
+    }
+    assert same
+    assert a.biome == b.biome
+}
+
+test "different seeds give different terrain" {
+    let a: bc.chunk.Chunk = generate(1, 0, 0)
+    let b: bc.chunk.Chunk = generate(2, 0, 0)
+    let i: u64 = 0
+    let diff: u64 = 0
+    while i < bc.chunk.BLOCKS.to_u64() {
+        if a.blocks[i] != b.blocks[i] { diff += 1 }
+        i += 1
+    }
+    assert diff > 500
+}
+
+test "bedrock floor is never carved away" {
+    let c: bc.chunk.Chunk = generate(77, 5, 5)
+    let x: i32 = 0
+    while x < 16 {
+        let z: i32 = 0
+        while z < 16 {
+            let b: u8 = c.blocks[bc.chunk.idx(x.to_u32(), 0, z.to_u32())]
+            assert b == bc.blocks.BEDROCK
+            z += 1
+        }
+        x += 1
+    }
+}
+
+test "oceans hold water and land holds air" {
+    let c: bc.chunk.Chunk = generate(31337, 0, 0)
+    let x: i32 = 0
+    while x < 16 {
+        let z: i32 = 0
+        while z < 16 {
+            let h: i32 = c.height_at(x.to_u32(), z.to_u32())
+            let above: u8 = c.blocks[bc.chunk.idx(x.to_u32(), (h + 1).to_u32(), z.to_u32())]
+            if h < bc.chunk.SEA_LEVEL {
+                assert above == bc.blocks.WATER || above == bc.blocks.AIR
+            }
+            z += 1
+        }
+        x += 1
+    }
+}
+
+test "height map matches the block column" {
+    let c: bc.chunk.Chunk = generate(2024, -2, 9)
+    let x: i32 = 0
+    while x < 16 {
+        let z: i32 = 0
+        while z < 16 {
+            let h: i32 = c.height_at(x.to_u32(), z.to_u32())
+            let top: u8 = c.blocks[bc.chunk.idx(x.to_u32(), h.to_u32(), z.to_u32())]
+            assert top != bc.blocks.AIR
+            z += 1
+        }
+        x += 1
+    }
+}
+
+test "population adds trees without breaking determinism" {
+    let w: bc.chunk.World = bc.chunk.World.new(555)
+    let dz: i32 = -1
+    while dz <= 1 {
+        let dx: i32 = -1
+        while dx <= 1 {
+            let c: bc.chunk.Chunk = generate(555, dx, dz)
+            bc.chunk.World.insert(mut w, move c)
+            dx += 1
+        }
+        dz += 1
+    }
+    let ci: i32 = w.find(0, 0)
+    assert ci >= 0
+    populate(mut w, ci)
+    assert w.chunks[ci.to_u64()].state == bc.chunk.ST_POPULATED
+    // Count logs somewhere in the 3x3 area: a forest chunk should have some.
+    let logs: u64 = 0
+    let k: u64 = 0
+    while k < w.chunks.len() {
+        let i: u64 = 0
+        while i < bc.chunk.BLOCKS.to_u64() {
+            let b: u8 = w.chunks[k].blocks[i]
+            if b == bc.blocks.LOG_OAK || b == bc.blocks.LOG_BIRCH || b == bc.blocks.LOG_SPRUCE
+                || b == bc.blocks.CACTUS {
+                logs += 1
+            }
+            i += 1
+        }
+        k += 1
+    }
+    assert logs > 0 || w.chunks[ci.to_u64()].biome == B_OCEAN
+}

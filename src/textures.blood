@@ -1,0 +1,753 @@
+/// Every block texture is generated here at startup, as pixel art in RGBA8.
+/// The host uploads the buffer as one 2D texture array, so the game ships with
+/// zero image files.
+namespace bc.textures
+
+pub const SIZE: u32 = 16
+pub const LAYERS: u32 = 45
+pub const BYTES: u32 = SIZE * SIZE * 4 * LAYERS
+
+fn c8(v: i32) -> u8 {
+    if v < 0 { return 0 }
+    if v > 255 { return 255 }
+    v.to_u8()
+}
+
+fn off(layer: u32, x: u32, y: u32) -> u32 {
+    ((layer * SIZE * SIZE + y * SIZE + x) * 4)
+}
+
+fn px(mut d: Vec<u8>, layer: u32, x: u32, y: u32, r: i32, g: i32, b: i32, a: i32) {
+    let o: u32 = off(layer, x, y)
+    d[o.to_u64()] = c8(r)
+    d[(o + 1).to_u64()] = c8(g)
+    d[(o + 2).to_u64()] = c8(b)
+    d[(o + 3).to_u64()] = c8(a)
+}
+
+/// Deterministic per-pixel noise in [-1, 1].
+fn pn(layer: u32, x: u32, y: u32, salt: u32) -> f32 {
+    let h: u32 = bc.noise.hash3(x.to_i32(), y.to_i32(), layer.to_i32(), salt ^ 0x51ed_2701)
+    bc.noise.unit01(h) * 2.0 - 1.0
+}
+
+fn fill_noise(mut d: Vec<u8>, layer: u32, r: i32, g: i32, b: i32, amp: f32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let n: f32 = pn(layer, x, y, salt) * amp
+            let ni: i32 = n.to_i32()
+            px(mut d, layer, x, y, r + ni, g + ni, b + ni, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn base_dirt(mut d: Vec<u8>, layer: u32, r: i32, g: i32, b: i32, amp: f32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let n: f32 = pn(layer, x, y, salt)
+            let speck: f32 = if pn(layer, x, y, salt ^ 0x77) > 0.72 { -14.0 } else { 0.0 }
+            let ni: i32 = (n * amp + speck).to_i32()
+            px(mut d, layer, x, y, r + ni, g + ni, b + ni, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+/// Sprinkle a few bright highlights so flat stone catches the eye.
+fn speckle(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let i: u32 = 0
+    while i < 10 {
+        let h: u32 = bc.noise.hash2(i.to_i32(), 41, salt)
+        let x: u32 = (bc.noise.unit01(h) * 16.0).to_i32().to_u32()
+        let y: u32 = (bc.noise.unit01(h ^ 0x2b) * 16.0).to_i32().to_u32()
+        px(mut d, layer, x, y, 168, 168, 172, 255)
+        i += 1
+    }
+}
+
+/// A couple of short dark fissures so stone does not read as flat grey.
+fn stone_cracks(mut d: Vec<u8>, layer: u32, salt: u32) {
+    // Soft blotches instead of straight lines: straight cracks line up when the
+    // tile repeats and read as a lattice on large floors.
+    let i: u32 = 0
+    while i < 7 {
+        let h: u32 = bc.noise.hash2(i.to_i32(), 21, salt)
+        let x0: i32 = (bc.noise.unit01(h) * 14.0).to_i32()
+        let y0: i32 = (bc.noise.unit01(h ^ 0x9e) * 14.0).to_i32()
+        let dark: bool = (h & 1) == 0
+        let w: i32 = 2 + (bc.noise.unit01(h ^ 0x31) * 2.0).to_i32()
+        let t: i32 = 0
+        while t < w {
+            let u: i32 = 0
+            while u < w {
+                let x: i32 = x0 + t
+                let y: i32 = y0 + u
+                if x < 16 && y < 16 && !(t == w - 1 && u == w - 1) {
+                    let k: i32 = if dark { -16 } else { 14 }
+                    let n: f32 = pn(layer, x.to_u32(), y.to_u32(), salt) * 8.0
+                    let ni: i32 = n.to_i32()
+                    let base: i32 = if dark { 108 } else { 136 }
+                    px(mut d, layer, x.to_u32(), y.to_u32(),
+                        base + k + ni, base + k + ni, base + k + 4 + ni, 255)
+                }
+                u += 1
+            }
+            t += 1
+        }
+        i += 1
+    }
+}
+
+fn ore_blobs(mut d: Vec<u8>, layer: u32, r: i32, g: i32, b: i32, salt: u32) {
+    fill_noise(mut d, layer, 122, 122, 126, 11.0, salt)
+    // Four-ish ore clusters, each a small plus-shaped blob.
+    let i: u32 = 0
+    while i < 5 {
+        let h: u32 = bc.noise.hash2(i.to_i32(), 3, salt)
+        let cx: i32 = (bc.noise.unit01(h) * 13.0).to_i32() + 1
+        let cz: i32 = (bc.noise.unit01(h ^ 0xabcd) * 13.0).to_i32() + 1
+        let w: i32 = 1 + (bc.noise.unit01(h ^ 0x1234) * 1.6).to_i32()
+        let dx: i32 = -w
+        while dx <= w {
+            let dz: i32 = -w
+            while dz <= w {
+                let x: i32 = cx + dx
+                let y: i32 = cz + dz
+                if x >= 0 && y >= 0 && x < 16 && y < 16 {
+                    if dx.abs() + dz.abs() <= w + 1 {
+                        let sh: f32 = pn(layer, x.to_u32(), y.to_u32(), salt ^ 0x99) * 18.0
+                        let shi: i32 = sh.to_i32()
+                        px(mut d, layer, x.to_u32(), y.to_u32(), r + shi, g + shi, b + shi, 255)
+                    }
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+        i += 1
+    }
+}
+
+fn grass_top(mut d: Vec<u8>, layer: u32, salt: u32) {
+    // Chunky 4x4 cells keep the surface readable at close range, with a few
+    // darker specks so it does not turn into flat paint when magnified.
+    let cy: u32 = 0
+    while cy < 4 {
+        let cx: u32 = 0
+        while cx < 4 {
+            let h: u32 = bc.noise.hash2((cx + cy * 4).to_i32(), 3, salt)
+            let tone: i32 = (h & 3).to_i32()
+            let r: i32 = 88 + tone * 10
+            let g: i32 = 140 + tone * 12
+            let b: i32 = 54 + tone * 8
+            let y: u32 = 0
+            while y < 4 {
+                let x: u32 = 0
+                while x < 4 {
+                    let j: u32 = bc.noise.hash2(((cx * 4 + x) * 37 + (cy * 4 + y) * 91).to_i32(), 5, salt)
+                    let k: i32 = ((j & 7).to_i32() - 3) * 7
+                    px(mut d, layer, cx * 4 + x, cy * 4 + y, r + k, g + k, b + k, 255)
+                    x += 1
+                }
+                y += 1
+            }
+            cx += 1
+        }
+        cy += 1
+    }
+}
+
+fn grass_side(mut d: Vec<u8>, layer: u32, salt: u32) {
+    base_dirt(mut d, layer, 134, 96, 67, 12.0, salt)
+    // Grass overhang: 3-5 pixels deep with an irregular fringe.
+    let x: u32 = 0
+    while x < SIZE {
+        let h: u32 = bc.noise.hash2(x.to_i32(), 21, salt)
+        let depth: i32 = 3 + (bc.noise.unit01(h) * 2.3).to_i32()
+        let y: u32 = 0
+        while y.to_i32() < depth {
+            let n: f32 = pn(layer, x, y, salt ^ 0x31) * 16.0
+            let ni: i32 = n.to_i32()
+            px(mut d, layer, x, y, 96 + ni, 146 + ni, 62 + ni, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn bark(mut d: Vec<u8>, layer: u32, r: i32, g: i32, b: i32, dark: i32, salt: u32) {
+    base_dirt(mut d, layer, r, g, b, 8.0, salt)
+    // Vertical grooves.
+    let x: u32 = 0
+    while x < SIZE {
+        let h: u32 = bc.noise.hash2(x.to_i32(), 4, salt)
+        if bc.noise.unit01(h) > 0.68 {
+            let y: u32 = 0
+            while y < SIZE {
+                let jitter: i32 = (pn(layer, x, y, salt ^ 0x2) * 2.0).to_i32()
+                px(mut d, layer, x, y, r - dark + jitter, g - dark + jitter, b - dark + jitter, 255)
+                y += 1
+            }
+        }
+        x += 1
+    }
+}
+
+fn log_top(mut d: Vec<u8>, layer: u32, inner: i32, outer: i32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let dx: f32 = x.to_f32() - 7.5
+            let dy: f32 = y.to_f32() - 7.5
+            let r: f32 = (dx * dx + dy * dy).sqrt()
+            let ring: f32 = (r * 1.9).floor()
+            let band: i32 = (ring.to_i32() % 2) * (inner - outer) + outer
+            let jitter: i32 = (pn(layer, x, y, salt) * 7.0).to_i32()
+            px(mut d, layer, x, y, band + jitter, band - 12 + jitter, band - 30 + jitter, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn leaves(mut d: Vec<u8>, layer: u32, r: i32, g: i32, b: i32, hole_ratio: f32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let h: u32 = bc.noise.hash3(x.to_i32(), y.to_i32(), layer.to_i32(), salt)
+            let n: f32 = bc.noise.unit01(h)
+            let jitter: i32 = ((n * 2.0 - 1.0) * 26.0).to_i32()
+            if n < hole_ratio {
+                px(mut d, layer, x, y, 0, 0, 0, 0)
+            } else {
+                px(mut d, layer, x, y, r + jitter, g + jitter, b + jitter, 255)
+            }
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn planks(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let row: u32 = y / 4
+            let seam: bool = y % 4 == 3
+            let stagger: u32 = (row * 7) % 16
+            let vseam: bool = (x + stagger) % 16 == 0 || (x + stagger) % 16 == 1
+            let n: f32 = pn(layer, x, y, salt) * 10.0
+            let grain: i32 = ((x.to_f32() * 0.7 + row.to_f32() * 3.0).sin() * 6.0).to_i32()
+            let ni: i32 = n.to_i32() + grain
+            if seam || vseam {
+                px(mut d, layer, x, y, 118 + ni, 84 + ni, 46 + ni, 255)
+            } else {
+                px(mut d, layer, x, y, 168 + ni, 124 + ni, 74 + ni, 255)
+            }
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn cobble(mut d: Vec<u8>, layer: u32, salt: u32) {
+    // Cellular pattern: each cell is one cobble with a dark mortar gap.
+    let cx: [i32; 5] = [0, 5, 10, 14, 16]
+    let cy: [i32; 5] = [0, 4, 9, 13, 16]
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let mut_x: i32 = x.to_i32()
+            let mut_y: i32 = y.to_i32()
+            let cell_x: i32 = if mut_x < 5 { 0 } else if mut_x < 10 { 1 } else if mut_x < 14 { 2 } else { 3 }
+            let cell_y: i32 = if mut_y < 4 { 0 } else if mut_y < 9 { 1 } else if mut_y < 13 { 2 } else { 3 }
+            let lx: i32 = mut_x - cx[cell_x.to_u64()]
+            let ly: i32 = mut_y - cy[cell_y.to_u64()]
+            let w: i32 = cx[(cell_x + 1).to_u64()] - cx[cell_x.to_u64()]
+            let h: i32 = cy[(cell_y + 1).to_u64()] - cy[cell_y.to_u64()]
+            let edge: bool = lx == 0 || ly == 0 || lx == w - 1 || ly == h - 1
+            let n: f32 = pn(layer, x, y, salt) * 16.0
+            let shade: i32 = (lx.to_f32() * 1.4 + ly.to_f32() * 0.9).to_i32()
+            let ni: i32 = n.to_i32() + shade
+            let _ = mut_x
+            let _ = mut_y
+            if edge {
+                px(mut d, layer, x, y, 92 + ni / 2, 92 + ni / 2, 94 + ni / 2, 255)
+            } else {
+                px(mut d, layer, x, y, 138 + ni, 138 + ni, 142 + ni, 255)
+            }
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn bricks(mut d: Vec<u8>, layer: u32, salt: u32, r: i32, g: i32, b: i32, mortar: i32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let row: u32 = y / 4
+            let stagger: u32 = (row % 2) * 4
+            let is_mortar: bool = y % 4 == 3 || (x + stagger) % 8 == 0
+            let n: f32 = pn(layer, x, y, salt) * 12.0
+            let ni: i32 = n.to_i32()
+            if is_mortar {
+                px(mut d, layer, x, y, mortar + ni, mortar + ni, mortar + ni, 255)
+            } else {
+                px(mut d, layer, x, y, r + ni, g + ni, b + ni, 255)
+            }
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn plant_stem(mut d: Vec<u8>, layer: u32, salt: u32, petals_r: i32, petals_g: i32, petals_b: i32) {
+    // Clear tile.
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            px(mut d, layer, x, y, 0, 0, 0, 0)
+            y += 1
+        }
+        x += 1
+    }
+    // Stem.
+    let y: u32 = 6
+    while y < 16 {
+        px(mut d, layer, 7, y, 62, 112, 40, 255)
+        px(mut d, layer, 8, y, 52, 98, 34, 255)
+        y += 1
+    }
+    // Leaves on the stem.
+    px(mut d, layer, 6, 11, 74, 128, 46, 255)
+    px(mut d, layer, 9, 9, 74, 128, 46, 255)
+    px(mut d, layer, 5, 13, 66, 116, 42, 255)
+    // Petals.
+    let py: u32 = 2
+    while py < 7 {
+        let pxx: u32 = 5
+        while pxx < 11 {
+            let dx: f32 = pxx.to_f32() - 7.5
+            let dy: f32 = py.to_f32() - 4.0
+            if dx * dx + dy * dy < 7.0 {
+                let n: f32 = pn(layer, pxx, py, salt) * 18.0
+                let ni: i32 = n.to_i32()
+                px(mut d, layer, pxx, py, petals_r + ni, petals_g + ni, petals_b + ni, 255)
+            }
+            pxx += 1
+        }
+        py += 1
+    }
+    px(mut d, layer, 7, 4, 246, 220, 120, 255)
+    px(mut d, layer, 8, 4, 246, 220, 120, 255)
+}
+
+fn tall_grass_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            px(mut d, layer, x, y, 0, 0, 0, 0)
+            y += 1
+        }
+        x += 1
+    }
+    let i: u32 = 0
+    while i < 9 {
+        let h: u32 = bc.noise.hash2(i.to_i32(), 13, salt)
+        let bx: i32 = (bc.noise.unit01(h) * 15.0).to_i32()
+        let height: i32 = 6 + (bc.noise.unit01(h ^ 0x77) * 9.0).to_i32()
+        let lean: i32 = if bc.noise.unit01(h ^ 0x33) > 0.5 { 1 } else { -1 }
+        let k: i32 = 0
+        while k < height {
+            let y: i32 = 15 - k
+            let x: i32 = bx + (lean * k) / 6
+            if x >= 0 && x < 16 && y >= 0 {
+                let shade: i32 = 96 - k * 3
+                px(mut d, layer, x.to_u32(), y.to_u32(), shade - 6, shade + 46, shade - 34, 255)
+            }
+            k += 1
+        }
+        i += 1
+    }
+}
+
+fn torch_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            px(mut d, layer, x, y, 0, 0, 0, 0)
+            y += 1
+        }
+        x += 1
+    }
+    let y: u32 = 8
+    while y < 16 {
+        let n: i32 = (pn(layer, 7, y, salt) * 10.0).to_i32()
+        px(mut d, layer, 7, y, 138 + n, 100 + n, 56 + n, 255)
+        px(mut d, layer, 8, y, 118 + n, 84 + n, 44 + n, 255)
+        y += 1
+    }
+    // Flame.
+    let fx: u32 = 6
+    while fx < 10 {
+        let fy: u32 = 4
+        while fy < 8 {
+            let dx: f32 = fx.to_f32() - 7.5
+            let dy: f32 = fy.to_f32() - 6.0
+            if dx * dx * 1.6 + dy * dy < 3.6 {
+                let bright: i32 = 255 - (fy.to_i32() * 6)
+                px(mut d, layer, fx, fy, 255, bright, 90, 255)
+            }
+            fy += 1
+        }
+        fx += 1
+    }
+}
+
+fn water_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let w: f32 = ((x.to_f32() * 0.55 + y.to_f32() * 0.8).sin() * 0.5
+                + (x.to_f32() * 0.9 - y.to_f32() * 0.4).sin() * 0.5) * 0.5 + 0.5
+            let n: f32 = pn(layer, x, y, salt) * 10.0
+            let base: i32 = 26 + (w * 26.0).to_i32() + n.to_i32()
+            // Slightly translucent so the shallow bottom shows through.
+            px(mut d, layer, x, y, base - 16, base + 26, base + 78, 236)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn lava_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let w: f32 = ((x.to_f32() * 0.8 + y.to_f32() * 0.5).sin()
+                + (x.to_f32() * 0.3 - y.to_f32() * 1.1).sin()) * 0.25 + 0.5
+            let n: f32 = pn(layer, x, y, salt) * 22.0
+            let hot: i32 = (w * 90.0).to_i32() + n.to_i32()
+            px(mut d, layer, x, y, 180 + hot / 2, 60 + hot, 20, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn glass_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let border: bool = x == 0 || y == 0 || x == 15 || y == 15
+            if border {
+                px(mut d, layer, x, y, 206, 226, 234, 210)
+            } else if (x + y) % 9 == 0 && x > 1 && y > 1 && x < 14 && y < 14 {
+                px(mut d, layer, x, y, 226, 240, 246, 120)
+            } else {
+                px(mut d, layer, x, y, 210, 232, 240, 0)
+            }
+            y += 1
+        }
+        x += 1
+    }
+    let n: f32 = pn(layer, 3, 3, salt) * 0.0
+    let _ = n
+}
+
+fn ice_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let n: f32 = pn(layer, x, y, salt) * 14.0
+            let crack: bool = (x * 3 + y * 5) % 17 == 0
+            let ni: i32 = n.to_i32() + if crack { 26 } else { 0 }
+            px(mut d, layer, x, y, 168 + ni, 208 + ni, 246 + ni, 175)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn crack_tile(mut d: Vec<u8>, layer: u32, stage: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            px(mut d, layer, x, y, 0, 0, 0, 0)
+            y += 1
+        }
+        x += 1
+    }
+    // Branching fissures: each stage adds two more arms from the centre.
+    let arms: u32 = 2 + stage
+    let i: u32 = 0
+    while i < arms {
+        let h: u32 = bc.noise.hash2(i.to_i32(), stage.to_i32(), salt)
+        let ang: f32 = bc.noise.unit01(h) * 6.28
+        let len: f32 = 5.0 + bc.noise.unit01(h ^ 0x99) * 3.5
+        let (sa, ca) = ang.sin_cos()
+        let t: f32 = 0.0
+        while t < len {
+            let x: i32 = (7.5 + ca * t).to_i32()
+            let y: i32 = (7.5 + sa * t).to_i32()
+            if x >= 0 && y >= 0 && x < 16 && y < 16 {
+                let a: i32 = 210 - (t * 22.0).to_i32()
+                px(mut d, layer, x.to_u32(), y.to_u32(), 12, 12, 12, a)
+            }
+            t += 0.7
+        }
+        i += 1
+    }
+}
+
+fn sand_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let n: f32 = pn(layer, x, y, salt) * 13.0
+            let grain: i32 = if (x + y * 3) % 5 == 0 { 6 } else { 0 }
+            let ni: i32 = n.to_i32() + grain
+            px(mut d, layer, x, y, 224 + ni, 208 + ni, 156 + ni, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn gravel_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    fill_noise(mut d, layer, 134, 130, 128, 16.0, salt)
+    let i: u32 = 0
+    while i < 22 {
+        let h: u32 = bc.noise.hash2(i.to_i32(), 5, salt)
+        let x: u32 = (bc.noise.unit01(h) * 15.0).to_i32().to_u32()
+        let y: u32 = (bc.noise.unit01(h ^ 0x61) * 15.0).to_i32().to_u32()
+        let tone: i32 = 96 + (bc.noise.unit01(h ^ 0x12) * 60.0).to_i32()
+        px(mut d, layer, x, y, tone, tone - 2, tone - 4, 255)
+        px(mut d, layer, (x + 1) % 16, y, tone - 14, tone - 16, tone - 18, 255)
+        i += 1
+    }
+}
+
+fn snow_side(mut d: Vec<u8>, layer: u32, salt: u32) {
+    base_dirt(mut d, layer, 134, 96, 67, 12.0, salt)
+    let x: u32 = 0
+    while x < SIZE {
+        let h: u32 = bc.noise.hash2(x.to_i32(), 33, salt)
+        let depth: i32 = 5 + (bc.noise.unit01(h) * 2.2).to_i32()
+        let y: u32 = 0
+        while y.to_i32() < depth {
+            let n: f32 = pn(layer, x, y, salt ^ 0x71) * 9.0
+            let ni: i32 = n.to_i32()
+            px(mut d, layer, x, y, 236 + ni, 244 + ni, 250 + ni, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn cactus_side(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let ridge: bool = x == 1 || x == 7 || x == 14
+            let n: f32 = pn(layer, x, y, salt) * 10.0
+            let ni: i32 = n.to_i32()
+            if ridge {
+                px(mut d, layer, x, y, 46 + ni, 96 + ni, 40 + ni, 255)
+            } else {
+                px(mut d, layer, x, y, 74 + ni, 132 + ni, 58 + ni, 255)
+            }
+            if x % 5 == 2 && y % 6 == 3 {
+                px(mut d, layer, x, y, 214, 226, 198, 255)
+            }
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn cactus_top(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let dx: f32 = x.to_f32() - 7.5
+            let dy: f32 = y.to_f32() - 7.5
+            let r: f32 = (dx * dx + dy * dy).sqrt()
+            let n: i32 = (pn(layer, x, y, salt) * 9.0).to_i32()
+            let tone: i32 = if r > 6.2 { 58 } else if r > 3.2 { 82 } else { 96 }
+            px(mut d, layer, x, y, tone - 20 + n, tone + 34 + n, tone - 36 + n, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn sandstone_side(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let band: i32 = if y < 3 { 12 } else if y < 4 { -16 } else if y < 12 { 0 } else if y < 13 { -12 } else { 8 }
+            let n: i32 = (pn(layer, x, y, salt) * 10.0).to_i32()
+            px(mut d, layer, x, y, 222 + band + n, 206 + band + n, 156 + band + n, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+fn dead_bush_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            px(mut d, layer, x, y, 0, 0, 0, 0)
+            y += 1
+        }
+        x += 1
+    }
+    let i: u32 = 0
+    while i < 6 {
+        let h: u32 = bc.noise.hash2(i.to_i32(), 41, salt)
+        let bx: i32 = 3 + (bc.noise.unit01(h) * 10.0).to_i32()
+        let len: i32 = 5 + (bc.noise.unit01(h ^ 0x22) * 7.0).to_i32()
+        let lean: i32 = if bc.noise.unit01(h ^ 0x44) > 0.5 { 1 } else { -1 }
+        let k: i32 = 0
+        while k < len {
+            let y: i32 = 15 - k
+            let x: i32 = bx + (lean * k) / 4
+            if x >= 0 && x < 16 && y >= 0 {
+                px(mut d, layer, x.to_u32(), y.to_u32(), 122, 96, 54, 255)
+            }
+            k += 1
+        }
+        i += 1
+    }
+}
+
+fn clay_tile(mut d: Vec<u8>, layer: u32, salt: u32) {
+    let x: u32 = 0
+    while x < SIZE {
+        let y: u32 = 0
+        while y < SIZE {
+            let n: i32 = (pn(layer, x, y, salt) * 8.0).to_i32()
+            px(mut d, layer, x, y, 162 + n, 172 + n, 190 + n, 255)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+/// Write all 45 layers into a fresh RGBA8 buffer.
+pub fn build() -> Vec<u8> {
+    let d: Vec<u8> = Vec.filled<u8>(BYTES.to_u64(), 0)
+    fill_noise(mut d, bc.blocks.T_STONE.to_u32(), 124, 124, 128, 24.0, 11)
+    speckle(mut d, bc.blocks.T_STONE.to_u32(), 11)
+    stone_cracks(mut d, bc.blocks.T_STONE.to_u32(), 11)
+    base_dirt(mut d, bc.blocks.T_DIRT.to_u32(), 134, 96, 67, 13.0, 12)
+    grass_top(mut d, bc.blocks.T_GRASS_TOP.to_u32(), 13)
+    grass_side(mut d, bc.blocks.T_GRASS_SIDE.to_u32(), 14)
+    sand_tile(mut d, bc.blocks.T_SAND.to_u32(), 15)
+    gravel_tile(mut d, bc.blocks.T_GRAVEL.to_u32(), 16)
+    cobble(mut d, bc.blocks.T_COBBLE.to_u32(), 17)
+    bark(mut d, bc.blocks.T_LOG_SIDE.to_u32(), 104, 78, 46, 22, 18)
+    log_top(mut d, bc.blocks.T_LOG_TOP.to_u32(), 176, 130, 19)
+    leaves(mut d, bc.blocks.T_LEAVES.to_u32(), 66, 112, 44, 0.07, 20)
+    planks(mut d, bc.blocks.T_PLANKS.to_u32(), 21)
+    water_tile(mut d, bc.blocks.T_WATER.to_u32(), 22)
+    glass_tile(mut d, bc.blocks.T_GLASS.to_u32(), 23)
+    fill_noise(mut d, bc.blocks.T_BEDROCK.to_u32(), 62, 62, 64, 26.0, 24)
+    fill_noise(mut d, bc.blocks.T_SNOW.to_u32(), 240, 246, 251, 8.0, 25)
+    snow_side(mut d, bc.blocks.T_SNOW_SIDE.to_u32(), 26)
+    ore_blobs(mut d, bc.blocks.T_COAL.to_u32(), 26, 26, 28, 27)
+    ore_blobs(mut d, bc.blocks.T_IRON.to_u32(), 186, 148, 116, 28)
+    ore_blobs(mut d, bc.blocks.T_GOLD.to_u32(), 236, 198, 74, 29)
+    ore_blobs(mut d, bc.blocks.T_DIAMOND.to_u32(), 96, 226, 222, 30)
+    bark(mut d, bc.blocks.T_SPRUCE_SIDE.to_u32(), 78, 58, 34, 16, 31)
+    log_top(mut d, bc.blocks.T_SPRUCE_TOP.to_u32(), 128, 92, 32)
+    leaves(mut d, bc.blocks.T_SPRUCE_LEAVES.to_u32(), 44, 86, 44, 0.06, 33)
+    bark(mut d, bc.blocks.T_BIRCH_SIDE.to_u32(), 214, 210, 196, 26, 34)
+    log_top(mut d, bc.blocks.T_BIRCH_TOP.to_u32(), 216, 178, 35)
+    leaves(mut d, bc.blocks.T_BIRCH_LEAVES.to_u32(), 96, 142, 64, 0.06, 36)
+    cactus_side(mut d, bc.blocks.T_CACTUS_SIDE.to_u32(), 37)
+    cactus_top(mut d, bc.blocks.T_CACTUS_TOP.to_u32(), 38)
+    tall_grass_tile(mut d, bc.blocks.T_TALL_GRASS.to_u32(), 39)
+    plant_stem(mut d, bc.blocks.T_FLOWER_RED.to_u32(), 40, 214, 56, 48)
+    plant_stem(mut d, bc.blocks.T_FLOWER_YELLOW.to_u32(), 41, 240, 220, 70)
+    torch_tile(mut d, bc.blocks.T_TORCH.to_u32(), 42)
+    bricks(mut d, bc.blocks.T_BRICK.to_u32(), 43, 168, 82, 66, 176)
+    bricks(mut d, bc.blocks.T_STONE_BRICK.to_u32(), 44, 148, 148, 150, 108)
+    ice_tile(mut d, bc.blocks.T_ICE.to_u32(), 45)
+    clay_tile(mut d, bc.blocks.T_CLAY.to_u32(), 46)
+    sand_tile(mut d, bc.blocks.T_SANDSTONE_TOP.to_u32(), 47)
+    sandstone_side(mut d, bc.blocks.T_SANDSTONE_SIDE.to_u32(), 48)
+    dead_bush_tile(mut d, bc.blocks.T_DEAD_BUSH.to_u32(), 49)
+    lava_tile(mut d, bc.blocks.T_LAVA.to_u32(), 50)
+    let s: u32 = 0
+    while s < 5 {
+        crack_tile(mut d, bc.blocks.T_CRACK0.to_u32() + s, s, 51)
+        s += 1
+    }
+    d
+}
+
+test "texture buffer is the right size and opaque where expected" {
+    let t: Vec<u8> = build()
+    assert t.len() == BYTES.to_u64()
+    // Stone pixel (layer 0) is opaque grey.
+    let a: u8 = t[3]
+    assert a == 255
+    let r: u8 = t[0]
+    assert r > 60 && r < 205
+    // Grass top is greener than it is blue.
+    let g_off: u64 = (bc.blocks.T_GRASS_TOP.to_u32() * 256 * 4).to_u64()
+    let gr: u8 = t[g_off + 1]
+    let gb: u8 = t[g_off + 2]
+    assert gr > gb
+    // Tall grass has transparent pixels.
+    let t_off: u64 = (bc.blocks.T_TALL_GRASS.to_u32() * 256 * 4).to_u64()
+    let transparent: u64 = 0
+    let i: u64 = 0
+    while i < 256 {
+        if t[i * 4 + 3 + t_off] == 0 { transparent += 1 }
+        i += 1
+    }
+    assert transparent > 40
+}
+
+test "textures are deterministic" {
+    let a: Vec<u8> = build()
+    let b: Vec<u8> = build()
+    assert a.len() == b.len()
+    let i: u64 = 0
+    let same: bool = true
+    while i < a.len() {
+        if a[i] != b[i] { same = false }
+        i += 1
+    }
+    assert same
+}

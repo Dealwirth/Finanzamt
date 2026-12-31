@@ -1,0 +1,884 @@
+/// Chunk meshing: greedy face merging with per-vertex ambient occlusion and
+/// smooth sky/block light, plus a cross pass for plants.
+///
+/// Vertex layout (20 bytes, uploaded as-is into a WebGL buffer):
+///   f32 x, f32 y, f32 z            world-space position
+///   u16 u, u16 v                   tile units * 16 (texture repeat)
+///   u32 pack                       9b layer | 3b normal | 2b ao | 4b sky |
+///                                  4b block light | 3b tint
+namespace bc.mesh
+
+pub const VERT_BYTES: u32 = 20
+pub const PAD_X: i32 = 18
+pub const PAD_Z: i32 = 18
+pub const PAD_ROW: i32 = 324
+
+pub const VERT_PRESENT: u64 = 1
+
+pub struct Mesh {
+    pub verts: Vec<u8>
+    pub idx: Vec<u32>
+    pub ver: u32
+    pub quads: u32
+    pub vcount: u32
+}
+
+pub fn Mesh.new() -> Mesh {
+    Mesh {
+        verts: Vec.new<u8>(),
+        idx: Vec.new<u32>(),
+        ver: 0,
+        quads: 0,
+        vcount: 0,
+    }
+}
+
+pub fn Mesh.clear(mut m: Mesh) {
+    m.verts.clear()
+    m.idx.clear()
+    m.quads = 0
+    m.vcount = 0
+    m.ver += 1
+}
+
+pub fn Mesh.empty(m: Mesh) -> bool { m.vcount == 0 }
+
+/// Reusable scratch space so meshing never allocates per chunk.
+pub struct Scratch {
+    pub blocks: Vec<u8>,
+    pub light: Vec<u8>,
+    pub mask: Vec<u64>,
+    pub solid: Mesh,
+    pub cut: Mesh,
+    pub water: Mesh,
+    /// Monotonic stamp handed to every mesh it produces, so the host can never
+    /// mistake a fresh mesh for the one it replaced.
+    pub stamp: u32,
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        blocks: Vec.filled<u8>((PAD_X * bc.chunk.CY.to_i32() * PAD_Z).to_u64(), 0),
+        light: Vec.filled<u8>((PAD_X * bc.chunk.CY.to_i32() * PAD_Z).to_u64(), 0),
+        mask: Vec.filled<u64>((bc.chunk.CY * 16).to_u64(), 0),
+        solid: Mesh.new(),
+        cut: Mesh.new(),
+        water: Mesh.new(),
+        stamp: 0,
+    }
+}
+
+@overflow(wrap)
+fn pi(px: i32, py: i32, pz: i32) -> u64 { (py * PAD_ROW + pz * PAD_X + px).to_u64() }
+
+fn blk(sc: Scratch, px: i32, py: i32, pz: i32) -> u8 {
+    if py < 0 { return bc.blocks.BEDROCK }
+    if py > 127 { return bc.blocks.AIR }
+    sc.blocks[pi(px, py, pz)]
+}
+
+fn lit(sc: Scratch, px: i32, py: i32, pz: i32) -> u8 {
+    if py < 0 { return 0 }
+    if py > 127 { return 15 * 16 }
+    sc.light[pi(px, py, pz)]
+}
+
+fn sky_of(l: u8) -> u8 { l >> 4 }
+fn blk_of(l: u8) -> u8 { l & 15 }
+
+/// Copy one chunk (and its loaded neighbours) into the padded scratch buffers.
+/// Missing neighbours become stone so no wall is drawn at the world edge; the
+/// chunk is remeshed when a neighbour arrives.
+@overflow(wrap)
+pub fn fill_pad(mut w: bc.chunk.World, cx: i32, cz: i32, mut sc: Scratch) {
+    let nb: [i32; 9] = [-1; 9]
+    let dz: i32 = -1
+    while dz <= 1 {
+        let dx: i32 = -1
+        while dx <= 1 {
+            let slot: u64 = ((dz + 1) * 3 + (dx + 1)).to_u64()
+            nb[slot] = w.find(cx + dx, cz + dz)
+            dx += 1
+        }
+        dz += 1
+    }
+    // Interior: 16-byte runs straight out of the owning chunk.
+    let ci: i32 = nb[4]
+    if ci >= 0 {
+        let y: i32 = 0
+        while y < 128 {
+            let z: i32 = 0
+            while z < 16 {
+                let src: u64 = bc.chunk.idx(0, y.to_u32(), z.to_u32())
+                let dst: u64 = pi(1, y, z + 1)
+                let k: i32 = 0
+                while k < 16 {
+                    sc.blocks[dst + k.to_u64()] = w.chunks[ci.to_u64()].blocks[src + k.to_u64()]
+                    let l: u8 = (w.chunks[ci.to_u64()].sky[src + k.to_u64()] << 4)
+                        | w.chunks[ci.to_u64()].blight[src + k.to_u64()]
+                    sc.light[dst + k.to_u64()] = l
+                    k += 1
+                }
+                z += 1
+            }
+            y += 1
+        }
+    }
+    // Border ring from the 8 neighbours (and corners twice).
+    let y: i32 = 0
+    while y < 128 {
+        // left (x = -1) from chunk (-1, 0) at local x = 15
+        copy_col(w, nb[3], 15, y, 0, mut sc, 0)
+        // right (x = 16) from chunk (1, 0) at local x = 0
+        copy_col(w, nb[5], 0, y, 17, mut sc, 0)
+        // north (z = -1) from chunk (0, -1) at local z = 15
+        copy_row(w, nb[1], 0, 15, y, mut sc, 0)
+        // south (z = 16) from chunk (0, 1) at local z = 0
+        copy_row(w, nb[7], 0, 0, y, mut sc, 17)
+        // corners
+        copy_one(w, nb[0], 15, y, 15, mut sc, 0, 0)
+        copy_one(w, nb[2], 0, y, 15, mut sc, 17, 0)
+        copy_one(w, nb[6], 15, y, 0, mut sc, 0, 17)
+        copy_one(w, nb[8], 0, y, 0, mut sc, 17, 17)
+        y += 1
+    }
+}
+
+fn fill_absent(mut sc: Scratch, px: i32, py: i32, pz: i32) {
+    let i: u64 = pi(px, py, pz)
+    sc.blocks[i] = bc.blocks.STONE
+    sc.light[i] = 0
+}
+
+@overflow(wrap)
+fn copy_col(w: bc.chunk.World, ci: i32, lx: i32, y: i32, px: i32, mut sc: Scratch, _pad: i32) {
+    if ci < 0 {
+        let z: i32 = 0
+        while z < 16 {
+            fill_absent(mut sc, px, y, z + 1)
+            z += 1
+        }
+        return
+    }
+    let z: i32 = 0
+    while z < 16 {
+        let s: u64 = bc.chunk.idx(lx.to_u32(), y.to_u32(), z.to_u32())
+        let d: u64 = pi(px, y, z + 1)
+        sc.blocks[d] = w.chunks[ci.to_u64()].blocks[s]
+        sc.light[d] = (w.chunks[ci.to_u64()].sky[s] << 4) | w.chunks[ci.to_u64()].blight[s]
+        z += 1
+    }
+}
+
+@overflow(wrap)
+fn copy_row(w: bc.chunk.World, ci: i32, lx0: i32, lz: i32, y: i32, mut sc: Scratch, pz: i32) {
+    if ci < 0 {
+        let x: i32 = 0
+        while x < 16 {
+            fill_absent(mut sc, x + 1, y, pz)
+            x += 1
+        }
+        return
+    }
+    let x: i32 = 0
+    while x < 16 {
+        let s: u64 = bc.chunk.idx((lx0 + x).to_u32(), y.to_u32(), lz.to_u32())
+        let d: u64 = pi(x + 1, y, pz)
+        sc.blocks[d] = w.chunks[ci.to_u64()].blocks[s]
+        sc.light[d] = (w.chunks[ci.to_u64()].sky[s] << 4) | w.chunks[ci.to_u64()].blight[s]
+        x += 1
+    }
+}
+
+@overflow(wrap)
+fn copy_one(
+    w: bc.chunk.World, ci: i32, lx: i32, y: i32, lz: i32, mut sc: Scratch, px: i32, pz: i32,
+) {
+    if ci < 0 {
+        fill_absent(mut sc, px, y, pz)
+        return
+    }
+    let s: u64 = bc.chunk.idx(lx.to_u32(), y.to_u32(), lz.to_u32())
+    let d: u64 = pi(px, y, pz)
+    sc.blocks[d] = w.chunks[ci.to_u64()].blocks[s]
+    sc.light[d] = (w.chunks[ci.to_u64()].sky[s] << 4) | w.chunks[ci.to_u64()].blight[s]
+}
+
+// ── vertex assembly ───────────────────────────────────────────────────────────
+
+@overflow(wrap)
+fn push_vert(mut m: Mesh, x: f32, y: f32, z: f32, u: u16, v: u16, pack: u32) {
+    m.verts.push_u32_le(std.f32.to_bits(x))
+    m.verts.push_u32_le(std.f32.to_bits(y))
+    m.verts.push_u32_le(std.f32.to_bits(z))
+    m.verts.push_u16_le(u)
+    m.verts.push_u16_le(v)
+    m.verts.push_u32_le(pack)
+    m.vcount += 1
+}
+
+@overflow(wrap)
+fn quad_indices(mut m: Mesh) {
+    let b: u32 = m.vcount - 4
+    m.idx.push(b)
+    m.idx.push(b + 1)
+    m.idx.push(b + 2)
+    m.idx.push(b)
+    m.idx.push(b + 2)
+    m.idx.push(b + 3)
+    m.quads += 1
+}
+
+/// Ambient occlusion + smooth light for one corner of a face.
+/// `ax/az/ay` is the outward normal, `ux/uz/uy` and `vx/vz/vy` are the two
+/// tangents. Returns (sky, block light, ao).
+fn corner_shade(
+    sc: Scratch, nx: i32, ny: i32, nz: i32, t1x: i32, t1y: i32, t1z: i32, t2x: i32, t2y: i32,
+    t2z: i32, du: i32, dv: i32,
+) -> (u8, u8, u8) {
+    let s1x: i32 = nx + t1x * du
+    let s1y: i32 = ny + t1y * du
+    let s1z: i32 = nz + t1z * du
+    let s2x: i32 = nx + t2x * dv
+    let s2y: i32 = ny + t2y * dv
+    let s2z: i32 = nz + t2z * dv
+    let cxx: i32 = s1x + t2x * dv
+    let cyy: i32 = s1y + t2y * dv
+    let czz: i32 = s1z + t2z * dv
+
+    let o1: bool = bc.blocks.is_opaque(blk(sc, s1x, s1y, s1z))
+    let o2: bool = bc.blocks.is_opaque(blk(sc, s2x, s2y, s2z))
+    let oc: bool = bc.blocks.is_opaque(blk(sc, cxx, cyy, czz))
+    let ao: u8 = if o1 && o2 {
+        0
+    } else {
+        let n: u8 = (if o1 { 1 } else { 0 }) + (if o2 { 1 } else { 0 }) + (if oc { 1 } else { 0 })
+        3 - n
+    }
+
+    let l0: u8 = lit(sc, nx, ny, nz)
+    let sky_sum: u32 = sky_of(l0).to_u32()
+    let blk_sum: u32 = blk_of(l0).to_u32()
+    let cnt: u32 = 1
+    let a: u8 = lit(sc, nx + t1x * du, ny + t1y * du, nz + t1z * du)
+    let b: u8 = lit(sc, nx + t2x * dv, ny + t2y * dv, nz + t2z * dv)
+    let c: u8 = lit(sc, cxx, cyy, czz)
+    sky_sum += sky_of(a).to_u32() + sky_of(b).to_u32() + sky_of(c).to_u32()
+    blk_sum += blk_of(a).to_u32() + blk_of(b).to_u32() + blk_of(c).to_u32()
+    cnt += 3
+    let sky: u8 = (sky_sum / cnt).to_u8()
+    let bl: u8 = (blk_sum / cnt).to_u8()
+    (sky, bl, ao)
+}
+
+/// Pack one corner (2 bits ao, 4 sky, 4 block light) into a key slot.
+@overflow(wrap)
+fn pack_corner(k: u64, slot: u32, sky: u8, bl: u8, ao: u8) -> u64 {
+    let sh: u32 = 15 + slot * 10
+    let bits: u64 = (ao.to_u64() & 3)
+        | ((sky.to_u64() & 15) << 2)
+        | ((bl.to_u64() & 15) << 6)
+    k | (bits << sh)
+}
+
+@overflow(wrap)
+fn corner_field(k: u64, slot: u32) -> u64 { (k >> (15 + slot * 10)) & 1023 }
+
+@overflow(wrap)
+fn unpack_ao(k: u64, slot: u32) -> u32 { ((k >> (15 + slot * 10)) & 3).to_u32() }
+@overflow(wrap)
+fn unpack_sky(k: u64, slot: u32) -> u32 { ((k >> (17 + slot * 10)) & 15).to_u32() }
+@overflow(wrap)
+fn unpack_bl(k: u64, slot: u32) -> u32 { ((k >> (21 + slot * 10)) & 15).to_u32() }
+
+// ── sweep + greedy merge ──────────────────────────────────────────────────────
+//
+// Face table (index -> geometry). The tangent basis of every face satisfies
+// t1 x t2 = normal, so emitting corners in (i0,j0),(i1,j0),(i1,j1),(i0,j1)
+// order gives counter-clockwise winding seen from outside.
+//
+//  0 +Y: slice y, i=z (16), j=x (16), t1=+Z t2=+X
+//  1 -Y: slice y, i=x (16), j=z (16), t1=+X t2=+Z
+//  2 +X: slice x, i=y (128), j=z (16), t1=+Y t2=+Z
+//  3 -X: slice x, i=z (16), j=y (128), t1=+Z t2=+Y
+//  4 +Z: slice z, i=x (16), j=y (128), t1=+X t2=+Y
+//  5 -Z: slice z, i=y (128), j=x (16), t1=+Y t2=+X
+
+fn dim_i(f: u32) -> i32 { if f == 2 || f == 5 { 128 } else { 16 } }
+fn dim_j(f: u32) -> i32 { if f == 3 || f == 4 { 128 } else { 16 } }
+fn dim_s(f: u32) -> i32 { if f == 0 || f == 1 { 128 } else { 16 } }
+
+/// Local cell (x, y, z) for (face, slice, i, j).
+@overflow(wrap)
+fn cell_of(f: u32, slice: i32, i: i32, j: i32, out: [i32; 3]) -> [i32; 3] {
+    let x: i32 = match f {
+        0 => j,
+        1 => i,
+        2 => slice,
+        3 => slice,
+        4 => i,
+        _ => j,
+    }
+    let y: i32 = match f {
+        0 => slice,
+        1 => slice,
+        2 => i,
+        3 => j,
+        4 => j,
+        _ => i,
+    }
+    let z: i32 = match f {
+        0 => i,
+        1 => j,
+        2 => j,
+        3 => i,
+        4 => slice,
+        _ => slice,
+    }
+    let _ = out
+    [x, y, z]
+}
+
+@overflow(wrap)
+fn normal_of(f: u32, out: [i32; 3]) -> [i32; 3] {
+    let _ = out
+    match f {
+        0 => [0, 1, 0],
+        1 => [0, -1, 0],
+        2 => [1, 0, 0],
+        3 => [-1, 0, 0],
+        4 => [0, 0, 1],
+        _ => [0, 0, -1],
+    }
+}
+
+@overflow(wrap)
+fn tangent1_of(f: u32, out: [i32; 3]) -> [i32; 3] {
+    let _ = out
+    match f {
+        0 => [0, 0, 1],
+        1 => [1, 0, 0],
+        2 => [0, 1, 0],
+        3 => [0, 0, 1],
+        4 => [1, 0, 0],
+        _ => [0, 1, 0],
+    }
+}
+
+@overflow(wrap)
+fn tangent2_of(f: u32, out: [i32; 3]) -> [i32; 3] {
+    let _ = out
+    match f {
+        0 => [1, 0, 0],
+        1 => [0, 0, 1],
+        2 => [0, 0, 1],
+        3 => [0, 1, 0],
+        4 => [0, 1, 0],
+        _ => [1, 0, 0],
+    }
+}
+
+/// Palette index (0..15) selecting the biome tint applied in the shader.
+pub fn tint_index(biome: u8, block_tint: u8) -> u32 {
+    if block_tint == bc.blocks.TINT_NONE { return 0 }
+    if block_tint == bc.blocks.TINT_WATER { return 1 }
+    if block_tint == bc.blocks.TINT_SPRUCE { return 9 }
+    if block_tint == bc.blocks.TINT_BIRCH { return 8 }
+    if block_tint == bc.blocks.TINT_FOLIAGE {
+        return match biome {
+            bc.worldgen.B_FOREST => 7,
+            bc.worldgen.B_BIRCH => 8,
+            bc.worldgen.B_TAIGA => 9,
+            bc.worldgen.B_DESERT => 10,
+            bc.worldgen.B_SNOW => 11,
+            _ => 6,
+        }
+    }
+    // Grass tint follows the biome.
+    match biome {
+        bc.worldgen.B_FOREST => 3,
+        bc.worldgen.B_BIRCH => 3,
+        bc.worldgen.B_DESERT => 4,
+        bc.worldgen.B_SNOW => 5,
+        bc.worldgen.B_TAIGA => 5,
+        _ => 2,
+    }
+}
+
+fn category_of(id: u8) -> u64 {
+    if bc.blocks.is_liquid(id) { 2 } else if bc.blocks.is_cutout(id) { 1 } else { 0 }
+}
+
+/// Build the greedy mask for one slice of one face direction.
+@overflow(wrap)
+fn build_mask(mut sc: Scratch, f: u32, slice: i32, w_biome: u8) {
+    let du: i32 = dim_i(f)
+    let dv: i32 = dim_j(f)
+    let nn: [i32; 3] = normal_of(f, [0, 0, 0])
+    let t1: [i32; 3] = tangent1_of(f, [0, 0, 0])
+    let t2: [i32; 3] = tangent2_of(f, [0, 0, 0])
+    let i: i32 = 0
+    while i < du {
+        let j: i32 = 0
+        while j < dv {
+            let c: [i32; 3] = cell_of(f, slice, i, j, [0, 0, 0])
+            let px: i32 = c[0] + 1
+            let py: i32 = c[1]
+            let pz: i32 = c[2] + 1
+            let b: u8 = blk(sc, px, py, pz)
+            let slot: u64 = (i * dv + j).to_u64()
+            if b == bc.blocks.AIR || bc.blocks.is_plant(b) {
+                sc.mask[slot] = 0
+            } else {
+                let nb: u8 = blk(sc, px + nn[0], py + nn[1], pz + nn[2])
+                if !bc.blocks.face_visible(b, nb) {
+                    sc.mask[slot] = 0
+                } else {
+                    let layer: u64 = bc.blocks.tex(b, f.to_u8()).to_u64()
+                    let tint: u64 = tint_index(w_biome, bc.blocks.tint(b)).to_u64()
+                    let cat: u64 = category_of(b)
+                    let k: u64 = VERT_PRESENT | (layer << 1) | (tint << 9) | (cat << 13)
+                    let nx: i32 = px + nn[0]
+                    let ny: i32 = py + nn[1]
+                    let nz: i32 = pz + nn[2]
+                    let s0: (u8, u8, u8) = corner_shade(
+                        sc, nx, ny, nz, t1[0], t1[1], t1[2], t2[0], t2[1], t2[2], -1, -1,
+                    )
+                    k = pack_corner(k, 0, s0.0, s0.1, s0.2)
+                    let s1: (u8, u8, u8) = corner_shade(
+                        sc, nx, ny, nz, t1[0], t1[1], t1[2], t2[0], t2[1], t2[2], 1, -1,
+                    )
+                    k = pack_corner(k, 1, s1.0, s1.1, s1.2)
+                    let s2: (u8, u8, u8) = corner_shade(
+                        sc, nx, ny, nz, t1[0], t1[1], t1[2], t2[0], t2[1], t2[2], 1, 1,
+                    )
+                    k = pack_corner(k, 2, s2.0, s2.1, s2.2)
+                    let s3: (u8, u8, u8) = corner_shade(
+                        sc, nx, ny, nz, t1[0], t1[1], t1[2], t2[0], t2[1], t2[2], -1, 1,
+                    )
+                    k = pack_corner(k, 3, s3.0, s3.1, s3.2)
+                    sc.mask[slot] = k
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// Push one merged quad into a mesh.
+@overflow(wrap)
+fn quad_into(
+    mut m: Mesh, f: u32, bx: i32, by: i32, bz: i32, t1: [i32; 3], t2: [i32; 3], i0: i32, j0: i32,
+    i1: i32, j1: i32, k: u64, ox: f32, oz: f32,
+) {
+    let layer: u32 = ((k >> 1) & 255).to_u32()
+    let tint: u32 = ((k >> 9) & 15).to_u32()
+    let w: u16 = (i1 - i0).to_u16()
+    let h: u16 = (j1 - j0).to_u16()
+    let ci: [i32; 4] = [i0, i1, i1, i0]
+    let cj: [i32; 4] = [j0, j0, j1, j1]
+    let cu: [u16; 4] = [0, w, w, 0]
+    let cv: [u16; 4] = [0, 0, h, h]
+    let q: u32 = 0
+    while q < 4 {
+        let ii: i32 = ci[q.to_u64()]
+        let jj: i32 = cj[q.to_u64()]
+        let x: i32 = bx + t1[0] * ii + t2[0] * jj
+        let y: i32 = by + t1[1] * ii + t2[1] * jj
+        let z: i32 = bz + t1[2] * ii + t2[2] * jj
+        let ao: u32 = unpack_ao(k, q)
+        let sky: u32 = unpack_sky(k, q)
+        let bl: u32 = unpack_bl(k, q)
+        let pack: u32 = (layer & 511)
+            | ((f & 7) << 9)
+            | ((ao & 3) << 12)
+            | ((sky & 15) << 14)
+            | ((bl & 15) << 18)
+            | ((tint & 15) << 22)
+        push_vert(
+            mut m, ox + x.to_f32(), y.to_f32(), oz + z.to_f32(), cu[q.to_u64()] * 16,
+            cv[q.to_u64()] * 16, pack,
+        )
+        q += 1
+    }
+    quad_indices(mut m)
+}
+
+/// Emit one merged quad into the mesh for its pipeline.
+@overflow(wrap)
+fn emit_quad(
+    mut sc: Scratch, f: u32, slice: i32, i0: i32, j0: i32, i1: i32, j1: i32, k: u64, ox: f32,
+    oz: f32,
+) {
+    let t1: [i32; 3] = tangent1_of(f, [0, 0, 0])
+    let t2: [i32; 3] = tangent2_of(f, [0, 0, 0])
+    let cat: u64 = (k >> 13) & 3
+    let base: [i32; 3] = cell_of(f, slice, 0, 0, [0, 0, 0])
+    // The face plane sits on the far side of the cell for positive normals.
+    let plane: i32 = if f == 0 || f == 2 || f == 4 { 1 } else { 0 }
+    let bx: i32 = if f == 2 || f == 3 { slice + plane } else { base[0] }
+    let by: i32 = if f == 0 || f == 1 { slice + plane } else { base[1] }
+    let bz: i32 = if f == 4 || f == 5 { slice + plane } else { base[2] }
+    if cat == 2 {
+        quad_into(mut sc.water, f, bx, by, bz, t1, t2, i0, j0, i1, j1, k, ox, oz)
+    } else if cat == 1 {
+        quad_into(mut sc.cut, f, bx, by, bz, t1, t2, i0, j0, i1, j1, k, ox, oz)
+    } else {
+        quad_into(mut sc.solid, f, bx, by, bz, t1, t2, i0, j0, i1, j1, k, ox, oz)
+    }
+}
+
+@overflow(wrap)
+fn sweep_slice(mut sc: Scratch, f: u32, slice: i32, ox: f32, oz: f32) {
+    let du: i32 = dim_i(f)
+    let dv: i32 = dim_j(f)
+    let i: i32 = 0
+    while i < du {
+        let j: i32 = 0
+        while j < dv {
+            let k: u64 = sc.mask[(i * dv + j).to_u64()]
+            if k == 0 {
+                j += 1
+            } else {
+                // Extend along i.
+                let w: i32 = 1
+                while i + w < du && sc.mask[((i + w) * dv + j).to_u64()] == k { w += 1 }
+                // Extend along j.
+                let h: i32 = 1
+                let grow: bool = true
+                while grow && j + h < dv {
+                    let ii: i32 = 0
+                    let row_ok: bool = true
+                    while ii < w {
+                        if sc.mask[((i + ii) * dv + j + h).to_u64()] != k { row_ok = false }
+                        ii += 1
+                    }
+                    if row_ok { h += 1 } else { grow = false }
+                }
+                emit_quad(mut sc, f, slice, i, j, i + w, j + h, k, ox, oz)
+                let a: i32 = 0
+                while a < w {
+                    let b: i32 = 0
+                    while b < h {
+                        sc.mask[((i + a) * dv + j + b).to_u64()] = 0
+                        b += 1
+                    }
+                    a += 1
+                }
+                j += h
+            }
+        }
+        i += 1
+    }
+}
+
+/// Crossed quads for plants and torches.
+@overflow(wrap)
+fn plant_pass(mut sc: Scratch, mut out: Mesh, ox: f32, oz: f32, w_biome: u8) {
+    let x: i32 = 0
+    while x < 16 {
+        let z: i32 = 0
+        while z < 16 {
+            let y: i32 = 0
+            while y < 128 {
+                let px: i32 = x + 1
+                let pz: i32 = z + 1
+                let b: u8 = blk(sc, px, y, pz)
+                if bc.blocks.is_plant(b) {
+                    let layer: u32 = bc.blocks.tex(b, 2).to_u32()
+                    let tint: u32 = tint_index(w_biome, bc.blocks.tint(b))
+                    let l: u8 = lit(sc, px, y, pz)
+                    let sky: u32 = sky_of(l).to_u32()
+                    let bl: u32 = blk_of(l).to_u32()
+                    let pack: u32 = (layer & 511)
+                        | (7 << 9)
+                        | (3 << 12)
+                        | ((sky & 15) << 14)
+                        | ((bl & 15) << 18)
+                        | ((tint & 15) << 22)
+                    let fx: f32 = ox
+                    let fz: f32 = oz
+                    let x0: f32 = fx + x.to_f32() + 0.146
+                    let x1: f32 = fx + x.to_f32() + 0.854
+                    let z0: f32 = fz + z.to_f32() + 0.146
+                    let z1: f32 = fz + z.to_f32() + 0.854
+                    let vy0: f32 = y.to_f32()
+                    let vy1: f32 = y.to_f32() + 1.0
+                    // Diagonal A.
+                    push_vert(mut out, x0, vy0, z0, 0, 16, pack)
+                    push_vert(mut out, x1, vy0, z1, 16, 16, pack)
+                    push_vert(mut out, x1, vy1, z1, 16, 0, pack)
+                    push_vert(mut out, x0, vy1, z0, 0, 0, pack)
+                    quad_indices(mut out)
+                    // Diagonal B.
+                    push_vert(mut out, x1, vy0, z0, 0, 16, pack)
+                    push_vert(mut out, x0, vy0, z1, 16, 16, pack)
+                    push_vert(mut out, x0, vy1, z1, 16, 0, pack)
+                    push_vert(mut out, x1, vy1, z0, 0, 0, pack)
+                    quad_indices(mut out)
+                }
+                y += 1
+            }
+            z += 1
+        }
+        x += 1
+    }
+}
+
+/// Rebuild all three meshes for the chunk at index `ci`.
+@overflow(wrap)
+pub fn build_chunk(mut w: bc.chunk.World, ci: i32, mut sc: Scratch) {
+    let biome: u8 = w.chunks[ci.to_u64()].biome
+    let cx: i32 = w.chunks[ci.to_u64()].cx
+    let cz: i32 = w.chunks[ci.to_u64()].cz
+    let ox: f32 = (cx * 16).to_f32()
+    let oz: f32 = (cz * 16).to_f32()
+    fill_pad(mut w, cx, cz, mut sc)
+    Mesh.clear(mut sc.solid)
+    Mesh.clear(mut sc.cut)
+    Mesh.clear(mut sc.water)
+    let f: u32 = 0
+    while f < 6 {
+        let s: i32 = 0
+        while s < dim_s(f) {
+            build_mask(mut sc, f, s, biome)
+            sweep_slice(mut sc, f, s, ox, oz)
+            s += 1
+        }
+        f += 1
+    }
+    let cut: Mesh = std.mem.replace(mut sc.cut, move Mesh.new())
+    plant_pass(mut sc, mut cut, ox, oz, biome)
+    let spare: Mesh = std.mem.replace(mut sc.cut, move cut)
+    Mesh.clear(mut spare)
+}
+
+/// Rebuild a chunk's meshes and swap them into the chunk.
+@overflow(wrap)
+pub fn remesh(mut w: bc.chunk.World, ci: i32, mut sc: Scratch) {
+    build_chunk(mut w, ci, mut sc)
+    sc.stamp += 1
+    w.chunks[ci.to_u64()].mesh_solid.ver = sc.stamp
+    w.chunks[ci.to_u64()].mesh_cut.ver = sc.stamp
+    w.chunks[ci.to_u64()].mesh_water.ver = sc.stamp
+    let old_s: Mesh = std.mem.replace(mut w.chunks[ci.to_u64()].mesh_solid, move sc.solid)
+    let old_c: Mesh = std.mem.replace(mut w.chunks[ci.to_u64()].mesh_cut, move sc.cut)
+    let old_w: Mesh = std.mem.replace(mut w.chunks[ci.to_u64()].mesh_water, move sc.water)
+    sc.solid = old_s
+    sc.cut = old_c
+    sc.water = old_w
+    w.chunks[ci.to_u64()].dirty = false
+}
+
+fn test_world3(seed: u32) -> bc.chunk.World {
+    let w: bc.chunk.World = bc.chunk.World.new(seed)
+    let dz: i32 = -1
+    while dz <= 1 {
+        let dx: i32 = -1
+        while dx <= 1 {
+            bc.chunk.World.insert(mut w, bc.chunk.Chunk.new(dx, dz))
+            dx += 1
+        }
+        dz += 1
+    }
+    w
+}
+
+test "a solid cube merges into six quads" {
+    let w: bc.chunk.World = test_world3(1)
+    let sc: Scratch = Scratch.new()
+    let x: i32 = 4
+    while x < 6 {
+        let y: i32 = 60
+        while y < 62 {
+            let z: i32 = 4
+            while z < 6 {
+                w.set(x, y, z, bc.blocks.STONE)
+                z += 1
+            }
+            y += 1
+        }
+        x += 1
+    }
+    let ci: i32 = w.find(0, 0)
+    remesh(mut w, ci, mut sc)
+    assert w.chunks[ci.to_u64()].mesh_solid.quads == 6
+    assert w.chunks[ci.to_u64()].mesh_solid.vcount == 24
+    assert w.chunks[ci.to_u64()].mesh_solid.idx.len() == 36
+    assert w.chunks[ci.to_u64()].mesh_cut.quads == 0
+}
+
+test "interior faces of a full chunk are culled" {
+    let w: bc.chunk.World = test_world3(2)
+    let x: i32 = 0
+    while x < 16 {
+        let z: i32 = 0
+        while z < 16 {
+            let y: i32 = 50
+            while y < 70 {
+                w.set(x, y, z, bc.blocks.STONE)
+                y += 1
+            }
+            z += 1
+        }
+        x += 1
+    }
+    let ci: i32 = w.find(0, 0)
+    let sc: Scratch = Scratch.new()
+    remesh(mut w, ci, mut sc)
+    // Top and bottom merge to one quad each, the four sides to one each.
+    assert w.chunks[ci.to_u64()].mesh_solid.quads == 6
+}
+
+test "a single floating block emits six faces with correct normals" {
+    let w: bc.chunk.World = test_world3(3)
+    w.set(8, 64, 8, bc.blocks.STONE)
+    let ci: i32 = w.find(0, 0)
+    let sc: Scratch = Scratch.new()
+    remesh(mut w, ci, mut sc)
+    let m: Mesh = w.chunks[ci.to_u64()].mesh_solid
+    assert m.quads == 6
+    // Every normal index 0..5 must appear exactly once.
+    let seen: [u32; 6] = [0; 6]
+    let v: u32 = 0
+    while v < 24 {
+        let off: u64 = v.to_u64() * 20 + 16
+        let pack: u32 = std.bytes.load_u32_le(m.verts.view_of(), off)
+        let n: u32 = (pack >> 9) & 7
+        seen[n.to_u64()] += 1
+        v += 1
+    }
+    let k: u64 = 0
+    while k < 6 {
+        assert seen[k] == 4
+        k += 1
+    }
+}
+
+test "plants produce crossed quads in the cutout mesh" {
+    let w: bc.chunk.World = test_world3(4)
+    w.set(3, 64, 3, bc.blocks.GRASS)
+    w.set(3, 65, 3, bc.blocks.TALL_GRASS)
+    let ci: i32 = w.find(0, 0)
+    let sc: Scratch = Scratch.new()
+    remesh(mut w, ci, mut sc)
+    assert w.chunks[ci.to_u64()].mesh_cut.quads == 2
+    assert w.chunks[ci.to_u64()].mesh_solid.quads == 6
+}
+
+test "water and glass are separated into their own meshes" {
+    let w: bc.chunk.World = test_world3(5)
+    w.set(1, 64, 1, bc.blocks.WATER)
+    w.set(2, 64, 1, bc.blocks.GLASS)
+    w.set(3, 64, 1, bc.blocks.STONE)
+    let ci: i32 = w.find(0, 0)
+    let sc: Scratch = Scratch.new()
+    remesh(mut w, ci, mut sc)
+    // Water sees all six faces; glass loses the one pressing into stone; the
+    // stone block still draws its face against the non-opaque glass.
+    assert w.chunks[ci.to_u64()].mesh_water.quads == 6
+    assert w.chunks[ci.to_u64()].mesh_cut.quads == 5
+    assert w.chunks[ci.to_u64()].mesh_solid.quads == 6
+}
+
+test "generated terrain meshes with sensible quad counts" {
+    let w: bc.chunk.World = test_world3(6)
+    let dz: i32 = -1
+    while dz <= 1 {
+        let dx: i32 = -1
+        while dx <= 1 {
+            let old: bc.chunk.Chunk = w.chunks[w.find(dx, dz).to_u64()].clone()
+            let _ = old
+            dx += 1
+        }
+        dz += 1
+    }
+    // Replace the empty chunks with real terrain.
+    let w2: bc.chunk.World = bc.chunk.World.new(6)
+    let dz2: i32 = -1
+    while dz2 <= 1 {
+        let dx2: i32 = -1
+        while dx2 <= 1 {
+            bc.chunk.World.insert(mut w2, bc.worldgen.generate(6, dx2, dz2))
+            dx2 += 1
+        }
+        dz2 += 1
+    }
+    let ci: i32 = w2.find(0, 0)
+    let sc: Scratch = Scratch.new()
+    remesh(mut w2, ci, mut sc)
+    let q: u32 = w2.chunks[ci.to_u64()].mesh_solid.quads
+    assert q > 0
+    assert q < 4000
+    let _ = w
+}
+
+fn check_mesh_bounds(m: Mesh, ox: f32, oz: f32) {
+    let n: u32 = m.vcount
+    assert m.verts.len() == n.to_u64() * 20
+    let k: u64 = 0
+    while k < n {
+        let base: u64 = k * 20
+        let x: f32 = std.f32.from_bits(m.verts[base].to_u32()
+            | (m.verts[base + 1].to_u32() << 8)
+            | (m.verts[base + 2].to_u32() << 16)
+            | (m.verts[base + 3].to_u32() << 24))
+        let y: f32 = std.f32.from_bits(m.verts[base + 4].to_u32()
+            | (m.verts[base + 5].to_u32() << 8)
+            | (m.verts[base + 6].to_u32() << 16)
+            | (m.verts[base + 7].to_u32() << 24))
+        let z: f32 = std.f32.from_bits(m.verts[base + 8].to_u32()
+            | (m.verts[base + 9].to_u32() << 8)
+            | (m.verts[base + 10].to_u32() << 16)
+            | (m.verts[base + 11].to_u32() << 24))
+        assert x - ox >= -1.0 && x - ox <= 17.0
+        assert y >= -1.0 && y <= 129.0
+        assert z - oz >= -1.0 && z - oz <= 17.0
+        k += 1
+    }
+    let q: u64 = 0
+    while q < m.idx.len() {
+        assert m.idx[q] < n
+        q += 1
+    }
+    assert m.idx.len() == m.quads.to_u64() * 6
+}
+
+test "generated chunks mesh inside their own bounds" {
+    // Regression guard: every emitted vertex must sit within one block of the
+    // chunk and every index must point at a real vertex. Bad data here shows up
+    // as black spikes across the screen because the GPU reads past the buffer.
+    let seed: u32 = 1234
+    let w: bc.chunk.World = bc.chunk.World.new(seed)
+    let dz: i32 = -1
+    while dz <= 1 {
+        let dx: i32 = -1
+        while dx <= 1 {
+            bc.chunk.World.insert(mut w, bc.worldgen.generate(seed, dx, dz))
+            dx += 1
+        }
+        dz += 1
+    }
+    let dz2: i32 = -1
+    while dz2 <= 1 {
+        let dx2: i32 = -1
+        while dx2 <= 1 {
+            let ci: i32 = bc.chunk.World.find(mut w, dx2, dz2)
+            bc.worldgen.populate(mut w, ci)
+            dx2 += 1
+        }
+        dz2 += 1
+    }
+    let sc: Scratch = Scratch.new()
+    let di: i32 = 0
+    while di < 9 {
+        build_chunk(mut w, di, mut sc)
+        let ox: f32 = (w.chunks[di.to_u64()].cx * 16).to_f32()
+        let oz: f32 = (w.chunks[di.to_u64()].cz * 16).to_f32()
+        check_mesh_bounds(sc.solid, ox, oz)
+        check_mesh_bounds(sc.cut, ox, oz)
+        check_mesh_bounds(sc.water, ox, oz)
+        di += 1
+    }
+}

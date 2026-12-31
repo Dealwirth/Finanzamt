@@ -1,0 +1,222 @@
+/// Deterministic noise: integer hashing, 2D/3D gradient noise, fBm and ridged
+/// variants. Every function is pure so world generation is reproducible from a
+/// seed alone, and every hot loop wraps its integer math on purpose.
+namespace bc.noise
+
+/// 32-bit avalanche mix (MurmurHash3 finalizer).
+@overflow(wrap)
+pub fn mix32(h0: u32) -> u32 {
+    let h: u32 = h0
+    h ^= h >> 16
+    h *= 0x7feb352d
+    h ^= h >> 15
+    h *= 0x846ca68b
+    h ^= h >> 16
+    h
+}
+
+@overflow(wrap)
+pub fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+    let h: u32 = seed
+    h ^= x.to_u32() * 0x27d4eb2d
+    h = h.rotate_left(13) ^ (y.to_u32() * 0x9e3779b1)
+    h ^= z.to_u32() * 0x85ebca6b
+    mix32(h)
+}
+
+@overflow(wrap)
+pub fn hash2(x: i32, z: i32, seed: u32) -> u32 {
+    let h: u32 = seed ^ 0x9e3779b9
+    h ^= x.to_u32() * 0x27d4eb2d
+    h = h.rotate_left(15) ^ (z.to_u32() * 0x85ebca6b)
+    mix32(h)
+}
+
+/// Uniform float in [0, 1) from a hash.
+pub fn unit01(h: u32) -> f32 {
+    let v: u32 = h >> 8
+    v.to_f32() * (1.0 / 16777216.0)
+}
+
+pub fn rand_range(h: u32, lo: f32, hi: f32) -> f32 {
+    lo + unit01(h) * (hi - lo)
+}
+
+pub fn rand_int(h: u32, lo: i32, hi_exclusive: i32) -> i32 {
+    let span: i32 = hi_exclusive - lo
+    if span <= 0 { return lo }
+    lo + (unit01(h) * span.to_f32()).to_i32()
+}
+
+@overflow(wrap)
+fn grad2(h: u32, x: f32, z: f32) -> f32 {
+    match h & 7 {
+        0 => x + z
+        1 => -x + z
+        2 => x - z
+        3 => -x - z
+        4 => x
+        5 => -x
+        6 => z
+        _ => -z
+    }
+}
+
+/// Classic 2D Perlin noise, roughly [-1, 1].
+pub fn perlin2(x: f32, z: f32, seed: u32) -> f32 {
+    let xf: f32 = x.floor()
+    let zf: f32 = z.floor()
+    let x0: i32 = xf.to_i32()
+    let z0: i32 = zf.to_i32()
+    let tx: f32 = x - xf
+    let tz: f32 = z - zf
+    let sx: f32 = tx * tx * tx * (tx * (tx * 6.0 - 15.0) + 10.0)
+    let sz: f32 = tz * tz * tz * (tz * (tz * 6.0 - 15.0) + 10.0)
+
+    let n00: f32 = grad2(hash2(x0, z0, seed), tx, tz)
+    let n10: f32 = grad2(hash2(x0 + 1, z0, seed), tx - 1.0, tz)
+    let n01: f32 = grad2(hash2(x0, z0 + 1, seed), tx, tz - 1.0)
+    let n11: f32 = grad2(hash2(x0 + 1, z0 + 1, seed), tx - 1.0, tz - 1.0)
+
+    let a: f32 = n00 + (n10 - n00) * sx
+    let b: f32 = n01 + (n11 - n01) * sx
+    let r: f32 = a + (b - a) * sz
+    // Scale so the practical range fills [-1, 1].
+    r * 1.30
+}
+
+@overflow(wrap)
+fn grad3(h: u32, x: f32, y: f32, z: f32) -> f32 {
+    let m: u32 = h & 15
+    let u: f32 = if (m & 8) != 0 { -x } else { x }
+    let v: f32 = if (m & 4) != 0 { -y } else { y }
+    let w: f32 = if (m & 2) != 0 { -z } else { z }
+    let k: u32 = m & 1
+    if k == 0 { u + v } else { w + v }
+}
+
+pub fn perlin3(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let xf: f32 = x.floor()
+    let yf: f32 = y.floor()
+    let zf: f32 = z.floor()
+    let x0: i32 = xf.to_i32()
+    let y0: i32 = yf.to_i32()
+    let z0: i32 = zf.to_i32()
+    let tx: f32 = x - xf
+    let ty: f32 = y - yf
+    let tz: f32 = z - zf
+    let sx: f32 = tx * tx * tx * (tx * (tx * 6.0 - 15.0) + 10.0)
+    let sy: f32 = ty * ty * ty * (ty * (ty * 6.0 - 15.0) + 10.0)
+    let sz: f32 = tz * tz * tz * (tz * (tz * 6.0 - 15.0) + 10.0)
+
+    let n000: f32 = grad3(hash3(x0, y0, z0, seed), tx, ty, tz)
+    let n100: f32 = grad3(hash3(x0 + 1, y0, z0, seed), tx - 1.0, ty, tz)
+    let n010: f32 = grad3(hash3(x0, y0 + 1, z0, seed), tx, ty - 1.0, tz)
+    let n110: f32 = grad3(hash3(x0 + 1, y0 + 1, z0, seed), tx - 1.0, ty - 1.0, tz)
+    let n001: f32 = grad3(hash3(x0, y0, z0 + 1, seed), tx, ty, tz - 1.0)
+    let n101: f32 = grad3(hash3(x0 + 1, y0, z0 + 1, seed), tx - 1.0, ty, tz - 1.0)
+    let n011: f32 = grad3(hash3(x0, y0 + 1, z0 + 1, seed), tx, ty - 1.0, tz - 1.0)
+    let n111: f32 = grad3(hash3(x0 + 1, y0 + 1, z0 + 1, seed), tx - 1.0, ty - 1.0, tz - 1.0)
+
+    let x00: f32 = n000 + (n100 - n000) * sx
+    let x10: f32 = n010 + (n110 - n010) * sx
+    let x01: f32 = n001 + (n101 - n001) * sx
+    let x11: f32 = n011 + (n111 - n011) * sx
+    let y0v: f32 = x00 + (x10 - x00) * sy
+    let y1v: f32 = x01 + (x11 - x01) * sy
+    (y0v + (y1v - y0v) * sz) * 1.1547
+}
+
+/// Fractal Brownian motion over `perlin2`.
+pub fn fbm2(x: f32, z: f32, seed: u32, octaves: u32) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 1.0
+    let norm: f32 = 0.0
+    let f: f32 = 1.0
+    let i: u32 = 0
+    while i < octaves {
+        sum += perlin2(x * f, z * f, seed.wrapping_add(i.wrapping_mul(1013))) * amp
+        norm += amp
+        amp *= 0.5
+        f *= 2.0
+        i += 1
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+pub fn fbm3(x: f32, y: f32, z: f32, seed: u32, octaves: u32) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 1.0
+    let norm: f32 = 0.0
+    let f: f32 = 1.0
+    let i: u32 = 0
+    while i < octaves {
+        sum += perlin3(x * f, y * f, z * f, seed.wrapping_add(i.wrapping_mul(2039))) * amp
+        norm += amp
+        amp *= 0.5
+        f *= 2.0
+        i += 1
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+/// Ridged multifractal: sharp mountain crests instead of rolling hills.
+pub fn ridged2(x: f32, z: f32, seed: u32, octaves: u32) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let norm: f32 = 0.0
+    let f: f32 = 1.0
+    let i: u32 = 0
+    while i < octaves {
+        let n: f32 = 1.0 - perlin2(x * f, z * f, seed.wrapping_add(i.wrapping_mul(7919))).abs()
+        sum += n * n * amp
+        norm += amp
+        amp *= 0.5
+        f *= 2.0
+        i += 1
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+test "hash is stable and well spread" {
+    assert hash2(0, 0, 7) == hash2(0, 0, 7)
+    assert hash2(1, 0, 7) != hash2(0, 0, 7)
+    assert hash3(3, -4, 5, 11) == hash3(3, -4, 5, 11)
+    let a: f32 = unit01(hash2(10, 20, 1))
+    assert a >= 0.0 && a < 1.0
+}
+
+test "perlin is bounded and continuous" {
+    let i: i32 = 0
+    while i < 200 {
+        let x: f32 = i.to_f32() * 0.37
+        let v: f32 = perlin2(x, x * 0.5, 42)
+        assert v >= -1.0 && v <= 1.0
+        i += 1
+    }
+    // Adjacent samples must not jump.
+    let step: f32 = 0.001
+    let s: i32 = 0
+    while s < 100 {
+        let x: f32 = s.to_f32() * 0.11
+        let d: f32 = perlin2(x, 1.5, 9) - perlin2(x + step, 1.5, 9)
+        assert d.abs() < 0.02
+        s += 1
+    }
+}
+
+test "noise is deterministic per seed" {
+    assert perlin2(1.25, -3.5, 3) == perlin2(1.25, -3.5, 3)
+    assert perlin2(1.25, -3.5, 3) != perlin2(1.25, -3.5, 4)
+    assert perlin3(0.5, 0.5, 0.5, 8) == perlin3(0.5, 0.5, 0.5, 8)
+    assert fbm2(2.0, 3.0, 5, 4) == fbm2(2.0, 3.0, 5, 4)
+}
+
+test "perlin3 zero at lattice points" {
+    let i: i32 = -3
+    while i < 4 {
+        let v: f32 = perlin3(i.to_f32(), (i * 2).to_f32(), (i * 3).to_f32(), 21)
+        assert v.abs() < 0.001
+        i += 1
+    }
+}

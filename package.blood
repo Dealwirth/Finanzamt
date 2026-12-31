@@ -1,0 +1,12 @@
+/// BloodCraft: a Minecraft-style voxel sandbox that runs in the browser.
+/// The whole engine (world generation, lighting, meshing, physics, gameplay,
+/// HUD) is Blood compiled to wasm32-unknown-unknown. `web/host.js` is a thin
+/// WebGL2 host that only uploads buffers and forwards input.
+Package {
+    name: "bloodcraft"
+    version: "1.0.0"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["host_*", "blood_*"] }
+}

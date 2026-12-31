@@ -1,0 +1,183 @@
+/// Vector and matrix math, integer helpers and easing curves.
+namespace bc.math
+
+pub const PI: f32 = 3.14159265358979
+pub const TAU: f32 = 6.28318530717959
+pub const DEG2RAD: f32 = 0.01745329251994
+pub const RAD2DEG: f32 = 57.2957795130823
+pub const EPS: f32 = 1.0e-6
+
+@derive(Copy, Eq)
+pub struct V3 { pub x: f32, pub y: f32, pub z: f32 }
+
+@derive(Copy, Eq)
+pub struct V2 { pub x: f32, pub y: f32 }
+
+pub fn V3.new(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+
+pub fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn V3.scale(a: V3, s: f32) -> V3 { V3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn V3.mul(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn V3.len(a: V3) -> f32 { a.dot(a).sqrt() }
+pub fn V3.norm(a: V3) -> V3 {
+    let l: f32 = a.len()
+    if l < EPS { V3 { x: 0.0, y: 0.0, z: 0.0 } } else { a.scale(1.0 / l) }
+}
+
+pub fn V3.lerp(a: V3, b: V3, t: f32) -> V3 {
+    V3 { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), z: lerp(a.z, b.z, t) }
+}
+
+pub fn V3.dist2(a: V3, b: V3) -> f32 {
+    let dx: f32 = a.x - b.x
+    let dy: f32 = a.y - b.y
+    let dz: f32 = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub fn clamp_i(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub fn min_f(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+pub fn max_f(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn min_i(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+pub fn max_i(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+pub fn smoothstep(t: f32) -> f32 {
+    let x: f32 = clamp(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+pub fn step_toward(cur: f32, target: f32, max_delta: f32) -> f32 {
+    if cur < target {
+        let n: f32 = cur + max_delta
+        if n > target { target } else { n }
+    } else {
+        let n: f32 = cur - max_delta
+        if n < target { target } else { n }
+    }
+}
+
+/// Truncation toward zero is what `to_i32` does; voxel floors need this instead.
+pub fn floor_i(x: f32) -> i32 {
+    let t: i32 = x.to_i32()
+    if x < 0.0 && x != t.to_f32() { t - 1 } else { t }
+}
+
+/// Positive modulo for negative operands (voxel coordinates go negative).
+@overflow(wrap)
+pub fn mod_i(a: i32, m: i32) -> i32 {
+    let r: i32 = a % m
+    if r < 0 { r + m } else { r }
+}
+
+@overflow(wrap)
+pub fn floor_div(a: i32, m: i32) -> i32 {
+    let q: i32 = a / m
+    let r: i32 = a % m
+    if r != 0 && (r < 0) != (m < 0) { q - 1 } else { q }
+}
+
+/// Row-major 4x4 matrix helpers. Column-major is what WebGL wants, so
+/// `to_gl` transposes while writing into the frame packet.
+pub fn mat4_identity() -> [f32; 16] {
+    [1.0, 0.0, 0.0, 0.0,
+     0.0, 1.0, 0.0, 0.0,
+     0.0, 0.0, 1.0, 0.0,
+     0.0, 0.0, 0.0, 1.0]
+}
+
+pub fn mat4_perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let f: f32 = 1.0 / (fov_y_rad * 0.5).tan()
+    let nf: f32 = 1.0 / (near - far)
+    [f / aspect, 0.0, 0.0, 0.0,
+     0.0, f, 0.0, 0.0,
+     0.0, 0.0, (far + near) * nf, -1.0,
+     0.0, 0.0, 2.0 * far * near * nf, 0.0]
+}
+
+/// View matrix from an eye position and yaw/pitch (radians, +yaw turns right).
+pub fn mat4_view(eye: V3, yaw: f32, pitch: f32) -> [f32; 16] {
+    let (sy, cy) = yaw.sin_cos()
+    let (sp, cp) = pitch.sin_cos()
+    // Forward vector of the camera.
+    let fx: f32 = sy * cp
+    let fy: f32 = -sp
+    let fz: f32 = -cy * cp
+    // Right and up basis.
+    let rx: f32 = cy
+    let ry: f32 = 0.0
+    let rz: f32 = sy
+    let ux: f32 = ry * fz - rz * fy
+    let uy: f32 = rz * fx - rx * fz
+    let uz: f32 = rx * fy - ry * fx
+    // Transposed rotation with translated eye.
+    let _ = fx
+    let _ = fy
+    let _ = fz
+    [rx, ux, -fx, 0.0,
+     ry, uy, -fy, 0.0,
+     rz, uz, -fz, 0.0,
+     -(rx * eye.x + ry * eye.y + rz * eye.z),
+     -(ux * eye.x + uy * eye.y + uz * eye.z),
+     -(-fx * eye.x + -fy * eye.y + -fz * eye.z),
+     1.0]
+}
+
+/// Camera forward unit vector from yaw/pitch.
+pub fn look_dir(yaw: f32, pitch: f32) -> V3 {
+    let (sy, cy) = yaw.sin_cos()
+    let (sp, cp) = pitch.sin_cos()
+    V3 { x: sy * cp, y: -sp, z: -cy * cp }
+}
+
+test "floor and mod stay non-negative" {
+    assert floor_i(2.7) == 2
+    assert floor_i(-2.1) == -3
+    assert floor_i(-3.0) == -3
+    assert mod_i(-1, 16) == 15
+    assert mod_i(-16, 16) == 0
+    assert floor_div(-1, 16) == -1
+    assert floor_div(-16, 16) == -1
+    assert floor_div(15, 16) == 0
+}
+
+test "vec algebra" {
+    let a: V3 = V3.new(1.0, 0.0, 0.0)
+    let b: V3 = V3.new(0.0, 1.0, 0.0)
+    assert a.dot(b) == 0.0
+    let c: V3 = a.cross(b)
+    assert c.z == 1.0 && c.x == 0.0
+    assert a.add(b).len() > 1.41 && a.add(b).len() < 1.42
+}
+
+test "look direction matches view basis" {
+    let d: V3 = look_dir(0.0, 0.0)
+    assert d.z < -0.99 && d.z > -1.01
+    let e: V3 = look_dir(PI * 0.5, 0.0)
+    assert e.x > 0.99 && e.x < 1.01
+    let up: V3 = look_dir(0.0, -PI * 0.25)
+    assert up.y > 0.7 && up.y < 0.71
+}

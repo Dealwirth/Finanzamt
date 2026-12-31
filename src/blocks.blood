@@ -1,0 +1,375 @@
+/// The voxel block registry: ids, render/collision/light flags, texture
+/// layers, mining hardness, sound groups and biome tints.
+namespace bc.blocks
+
+pub const AIR: u8 = 0
+pub const STONE: u8 = 1
+pub const GRASS: u8 = 2
+pub const DIRT: u8 = 3
+pub const COBBLESTONE: u8 = 4
+pub const PLANKS: u8 = 5
+pub const SAND: u8 = 6
+pub const GRAVEL: u8 = 7
+pub const LOG_OAK: u8 = 8
+pub const LEAVES_OAK: u8 = 9
+pub const WATER: u8 = 10
+pub const GLASS: u8 = 11
+pub const BEDROCK: u8 = 12
+pub const SNOW_BLOCK: u8 = 13
+pub const SNOW_GRASS: u8 = 14
+pub const COAL_ORE: u8 = 15
+pub const IRON_ORE: u8 = 16
+pub const GOLD_ORE: u8 = 17
+pub const DIAMOND_ORE: u8 = 18
+pub const LOG_SPRUCE: u8 = 19
+pub const LEAVES_SPRUCE: u8 = 20
+pub const LOG_BIRCH: u8 = 21
+pub const LEAVES_BIRCH: u8 = 22
+pub const CACTUS: u8 = 23
+pub const TALL_GRASS: u8 = 24
+pub const FLOWER_RED: u8 = 25
+pub const FLOWER_YELLOW: u8 = 26
+pub const TORCH: u8 = 27
+pub const BRICK: u8 = 28
+pub const STONE_BRICK: u8 = 29
+pub const ICE: u8 = 30
+pub const CLAY: u8 = 31
+pub const SANDSTONE: u8 = 32
+pub const DEAD_BUSH: u8 = 33
+pub const LAVA: u8 = 34
+pub const COUNT: u8 = 35
+
+// Texture array layers (see bc.textures for the generators).
+pub const T_STONE: u16 = 0
+pub const T_DIRT: u16 = 1
+pub const T_GRASS_TOP: u16 = 2
+pub const T_GRASS_SIDE: u16 = 3
+pub const T_SAND: u16 = 4
+pub const T_GRAVEL: u16 = 5
+pub const T_COBBLE: u16 = 6
+pub const T_LOG_SIDE: u16 = 7
+pub const T_LOG_TOP: u16 = 8
+pub const T_LEAVES: u16 = 9
+pub const T_PLANKS: u16 = 10
+pub const T_WATER: u16 = 11
+pub const T_GLASS: u16 = 12
+pub const T_BEDROCK: u16 = 13
+pub const T_SNOW: u16 = 14
+pub const T_SNOW_SIDE: u16 = 15
+pub const T_COAL: u16 = 16
+pub const T_IRON: u16 = 17
+pub const T_GOLD: u16 = 18
+pub const T_DIAMOND: u16 = 19
+pub const T_SPRUCE_SIDE: u16 = 20
+pub const T_SPRUCE_TOP: u16 = 21
+pub const T_SPRUCE_LEAVES: u16 = 22
+pub const T_BIRCH_SIDE: u16 = 23
+pub const T_BIRCH_TOP: u16 = 24
+pub const T_BIRCH_LEAVES: u16 = 25
+pub const T_CACTUS_SIDE: u16 = 26
+pub const T_CACTUS_TOP: u16 = 27
+pub const T_TALL_GRASS: u16 = 28
+pub const T_FLOWER_RED: u16 = 29
+pub const T_FLOWER_YELLOW: u16 = 30
+pub const T_TORCH: u16 = 31
+pub const T_BRICK: u16 = 32
+pub const T_STONE_BRICK: u16 = 33
+pub const T_ICE: u16 = 34
+pub const T_CLAY: u16 = 35
+pub const T_SANDSTONE_TOP: u16 = 36
+pub const T_SANDSTONE_SIDE: u16 = 37
+pub const T_DEAD_BUSH: u16 = 38
+pub const T_LAVA: u16 = 39
+pub const T_CRACK0: u16 = 40
+pub const T_LAYER_COUNT: u16 = 45
+pub const TEX_SIZE: u32 = 16
+
+// Face flags.
+pub const F_SOLID: u8 = 1
+pub const F_OPAQUE: u8 = 2
+pub const F_LIQUID: u8 = 4
+pub const F_CUTOUT: u8 = 8
+pub const F_PLANT: u8 = 16
+pub const F_EMIT: u8 = 32
+pub const F_REPLACEABLE: u8 = 64
+pub const F_UNBREAKABLE: u8 = 128
+
+// Tint palette indices (the shader multiplies by a biome colour).
+pub const TINT_NONE: u8 = 0
+pub const TINT_GRASS: u8 = 1
+pub const TINT_FOLIAGE: u8 = 2
+pub const TINT_WATER: u8 = 3
+pub const TINT_SPRUCE: u8 = 4
+pub const TINT_BIRCH: u8 = 5
+
+// Sound groups.
+pub const SFX_STONE: u8 = 0
+pub const SFX_DIRT: u8 = 1
+pub const SFX_GRASS: u8 = 2
+pub const SFX_WOOD: u8 = 3
+pub const SFX_SAND: u8 = 4
+pub const SFX_GLASS: u8 = 5
+pub const SFX_WATER: u8 = 6
+pub const SFX_LEAVES: u8 = 7
+pub const SFX_SNOW: u8 = 8
+
+const IDX_SIZE: u64 = 40
+
+// One row per id: SOLID | OPAQUE | LIQUID | CUTOUT | PLANT | EMIT | REPLACEABLE.
+const FLAGS: [u8; 40] = [
+    0,                                              // 0 air
+    F_SOLID | F_OPAQUE,                             // stone
+    F_SOLID | F_OPAQUE,                             // grass
+    F_SOLID | F_OPAQUE,                             // dirt
+    F_SOLID | F_OPAQUE,                             // cobblestone
+    F_SOLID | F_OPAQUE,                             // planks
+    F_SOLID | F_OPAQUE,                             // sand
+    F_SOLID | F_OPAQUE,                             // gravel
+    F_SOLID | F_OPAQUE,                             // log oak
+    F_SOLID | F_CUTOUT,                             // leaves oak
+    F_LIQUID | F_REPLACEABLE,                       // water
+    F_SOLID | F_CUTOUT,                             // glass
+    F_SOLID | F_OPAQUE | F_UNBREAKABLE,             // bedrock
+    F_SOLID | F_OPAQUE,                             // snow block
+    F_SOLID | F_OPAQUE,                             // snow grass
+    F_SOLID | F_OPAQUE,                             // coal ore
+    F_SOLID | F_OPAQUE,                             // iron ore
+    F_SOLID | F_OPAQUE,                             // gold ore
+    F_SOLID | F_OPAQUE,                             // diamond ore
+    F_SOLID | F_OPAQUE,                             // log spruce
+    F_SOLID | F_CUTOUT,                             // leaves spruce
+    F_SOLID | F_OPAQUE,                             // log birch
+    F_SOLID | F_CUTOUT,                             // leaves birch
+    F_SOLID | F_OPAQUE,                             // cactus
+    F_PLANT | F_CUTOUT | F_REPLACEABLE,             // tall grass
+    F_PLANT | F_CUTOUT | F_REPLACEABLE,             // flower red
+    F_PLANT | F_CUTOUT | F_REPLACEABLE,             // flower yellow
+    F_PLANT | F_CUTOUT | F_EMIT,                    // torch
+    F_SOLID | F_OPAQUE,                             // brick
+    F_SOLID | F_OPAQUE,                             // stone brick
+    F_SOLID | F_CUTOUT,                             // ice
+    F_SOLID | F_OPAQUE,                             // clay
+    F_SOLID | F_OPAQUE,                             // sandstone
+    F_PLANT | F_CUTOUT | F_REPLACEABLE,             // dead bush
+    F_LIQUID | F_EMIT,                              // lava
+    0, 0, 0, 0, 0,
+]
+
+const EMISSION: [u8; 40] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 15,
+    0, 0, 0, 0, 0,
+]
+
+// Hardness in seconds for a bare hand.
+const HARDNESS: [f32; 40] = [
+    0.0, 7.5, 0.9, 0.75, 10.0, 3.0, 0.75, 0.9, 3.0, 0.35, 90.0, 0.45, 0.0,
+    1.2, 0.9, 11.0, 12.0, 12.0, 14.0, 3.0, 0.35, 3.0, 0.35, 1.0,
+    0.05, 0.05, 0.05, 0.1, 8.0, 8.0, 0.8, 0.9, 4.0, 0.05, 90.0,
+    0.0, 0.0, 0.0, 0.0, 0.0,
+]
+
+const TINT: [u8; 40] = [
+    TINT_NONE, TINT_NONE, TINT_GRASS, TINT_NONE, TINT_NONE, TINT_NONE, TINT_NONE,
+    TINT_NONE, TINT_NONE, TINT_FOLIAGE, TINT_WATER, TINT_NONE, TINT_NONE, TINT_NONE,
+    TINT_GRASS, TINT_NONE, TINT_NONE, TINT_NONE, TINT_NONE, TINT_NONE, TINT_SPRUCE,
+    TINT_NONE, TINT_BIRCH, TINT_NONE, TINT_GRASS, TINT_NONE, TINT_NONE, TINT_NONE,
+    TINT_NONE, TINT_NONE, TINT_NONE, TINT_NONE, TINT_NONE, TINT_NONE, TINT_NONE,
+    TINT_NONE, TINT_NONE, TINT_NONE, TINT_NONE, TINT_NONE,
+]
+
+const SFX: [u8; 40] = [
+    SFX_STONE, SFX_STONE, SFX_GRASS, SFX_DIRT, SFX_STONE, SFX_WOOD, SFX_SAND, SFX_DIRT,
+    SFX_WOOD, SFX_LEAVES, SFX_WATER, SFX_GLASS, SFX_STONE, SFX_SNOW, SFX_SNOW, SFX_STONE,
+    SFX_STONE, SFX_STONE, SFX_STONE, SFX_WOOD, SFX_LEAVES, SFX_WOOD, SFX_LEAVES, SFX_GRASS,
+    SFX_GRASS, SFX_GRASS, SFX_GRASS, SFX_WOOD, SFX_STONE, SFX_STONE, SFX_GLASS, SFX_DIRT,
+    SFX_STONE, SFX_GRASS, SFX_WATER, SFX_STONE, SFX_STONE, SFX_STONE, SFX_STONE, SFX_STONE,
+]
+
+pub fn valid(id: u8) -> bool { id.to_u64() < IDX_SIZE }
+
+pub fn flags(id: u8) -> u8 {
+    if !valid(id) { return 0 }
+    FLAGS[id.to_u64()]
+}
+
+pub fn has(id: u8, flag: u8) -> bool { (flags(id) & flag) != 0 }
+
+pub fn is_air(id: u8) -> bool { id == AIR }
+pub fn is_solid(id: u8) -> bool { has(id, F_SOLID) }
+pub fn is_opaque(id: u8) -> bool { has(id, F_OPAQUE) }
+pub fn is_liquid(id: u8) -> bool { has(id, F_LIQUID) }
+pub fn is_cutout(id: u8) -> bool { has(id, F_CUTOUT) }
+pub fn is_plant(id: u8) -> bool { has(id, F_PLANT) }
+pub fn is_replaceable(id: u8) -> bool { id == AIR || has(id, F_REPLACEABLE) }
+pub fn is_unbreakable(id: u8) -> bool { has(id, F_UNBREAKABLE) }
+
+pub fn emission(id: u8) -> u8 {
+    if !valid(id) { return 0 }
+    EMISSION[id.to_u64()]
+}
+
+pub fn hardness(id: u8) -> f32 {
+    if !valid(id) { return 1.0 }
+    HARDNESS[id.to_u64()]
+}
+
+pub fn tint(id: u8) -> u8 {
+    if !valid(id) { return TINT_NONE }
+    TINT[id.to_u64()]
+}
+
+pub fn sfx(id: u8) -> u8 {
+    if !valid(id) { return SFX_STONE }
+    SFX[id.to_u64()]
+}
+
+/// Light cost when light travels *through* a block.
+pub fn opacity(id: u8) -> u8 {
+    if id == AIR { return 0 }
+    if is_opaque(id) { return 15 }
+    if id == WATER { return 1 }
+    if id == LAVA { return 1 }
+    if id == ICE { return 1 }
+    0
+}
+
+/// Should a face of `self_id` be drawn against `neighbour`?
+/// Opaque neighbours hide the face; identical transparent blocks hide their
+/// shared face too so glass/ice/water do not show interior walls.
+pub fn face_visible(self_id: u8, neighbour: u8) -> bool {
+    if is_air(self_id) { return false }
+    if is_plant(self_id) { return true }
+    if is_opaque(neighbour) { return false }
+    if neighbour == self_id && (is_liquid(self_id) || self_id == GLASS || self_id == ICE) {
+        return false
+    }
+    // Leaves against leaves stay visible (cutout, looks better with faces).
+    true
+}
+
+/// Face index: 0 top, 1 bottom, 2 north(-z), 3 south(+z), 4 west(-x), 5 east(+x).
+pub fn tex(id: u8, face: u8) -> u16 {
+    match id {
+        GRASS => if face == 0 { T_GRASS_TOP } else if face == 1 { T_DIRT } else { T_GRASS_SIDE },
+        SNOW_GRASS => if face == 0 { T_SNOW } else if face == 1 { T_DIRT } else { T_SNOW_SIDE },
+        SANDSTONE => {
+            if face == 0 || face == 1 { T_SANDSTONE_TOP } else { T_SANDSTONE_SIDE }
+        }
+        CACTUS => if face == 0 || face == 1 { T_CACTUS_TOP } else { T_CACTUS_SIDE },
+        LOG_OAK => if face == 0 || face == 1 { T_LOG_TOP } else { T_LOG_SIDE },
+        LOG_SPRUCE => if face == 0 || face == 1 { T_SPRUCE_TOP } else { T_SPRUCE_SIDE },
+        LOG_BIRCH => if face == 0 || face == 1 { T_BIRCH_TOP } else { T_BIRCH_SIDE },
+        LEAVES_OAK => T_LEAVES,
+        LEAVES_SPRUCE => T_SPRUCE_LEAVES,
+        LEAVES_BIRCH => T_BIRCH_LEAVES,
+        STONE => T_STONE,
+        DIRT => T_DIRT,
+        COBBLESTONE => T_COBBLE,
+        PLANKS => T_PLANKS,
+        SAND => T_SAND,
+        GRAVEL => T_GRAVEL,
+        WATER => T_WATER,
+        GLASS => T_GLASS,
+        BEDROCK => T_BEDROCK,
+        SNOW_BLOCK => T_SNOW,
+        COAL_ORE => T_COAL,
+        IRON_ORE => T_IRON,
+        GOLD_ORE => T_GOLD,
+        DIAMOND_ORE => T_DIAMOND,
+        TALL_GRASS => T_TALL_GRASS,
+        FLOWER_RED => T_FLOWER_RED,
+        FLOWER_YELLOW => T_FLOWER_YELLOW,
+        TORCH => T_TORCH,
+        BRICK => T_BRICK,
+        STONE_BRICK => T_STONE_BRICK,
+        ICE => T_ICE,
+        CLAY => T_CLAY,
+        DEAD_BUSH => T_DEAD_BUSH,
+        LAVA => T_LAVA,
+        _ => T_STONE,
+    }
+}
+
+pub fn name(id: u8) -> str {
+    match id {
+        AIR => "air",
+        STONE => "stone",
+        GRASS => "grass_block",
+        DIRT => "dirt",
+        COBBLESTONE => "cobblestone",
+        PLANKS => "oak_planks",
+        SAND => "sand",
+        GRAVEL => "gravel",
+        LOG_OAK => "oak_log",
+        LEAVES_OAK => "oak_leaves",
+        WATER => "water",
+        GLASS => "glass",
+        BEDROCK => "bedrock",
+        SNOW_BLOCK => "snow_block",
+        SNOW_GRASS => "snowy_grass_block",
+        COAL_ORE => "coal_ore",
+        IRON_ORE => "iron_ore",
+        GOLD_ORE => "gold_ore",
+        DIAMOND_ORE => "diamond_ore",
+        LOG_SPRUCE => "spruce_log",
+        LEAVES_SPRUCE => "spruce_leaves",
+        LOG_BIRCH => "birch_log",
+        LEAVES_BIRCH => "birch_leaves",
+        CACTUS => "cactus",
+        TALL_GRASS => "grass",
+        FLOWER_RED => "poppy",
+        FLOWER_YELLOW => "dandelion",
+        TORCH => "torch",
+        BRICK => "bricks",
+        STONE_BRICK => "stone_bricks",
+        ICE => "ice",
+        CLAY => "clay",
+        SANDSTONE => "sandstone",
+        DEAD_BUSH => "dead_bush",
+        LAVA => "lava",
+        _ => "unknown",
+    }
+}
+
+test "registry invariants" {
+    assert !valid(COUNT) || COUNT.to_u64() < IDX_SIZE
+    assert is_solid(STONE) && !is_solid(AIR)
+    assert is_opaque(STONE) && !is_opaque(GLASS) && !is_opaque(LEAVES_OAK)
+    assert is_liquid(WATER) && is_liquid(LAVA)
+    assert is_plant(TALL_GRASS) && !is_plant(STONE)
+    assert emission(TORCH) == 14 && emission(LAVA) == 15 && emission(STONE) == 0
+    assert is_unbreakable(BEDROCK) && !is_unbreakable(DIRT)
+    assert is_replaceable(WATER) && is_replaceable(AIR) && !is_replaceable(STONE)
+    assert hardness(STONE) > hardness(DIRT)
+}
+
+test "face culling rules" {
+    assert !face_visible(AIR, STONE)
+    assert face_visible(STONE, AIR)
+    assert !face_visible(STONE, DIRT)
+    assert face_visible(GLASS, AIR)
+    assert !face_visible(GLASS, GLASS)
+    assert !face_visible(WATER, WATER)
+    assert face_visible(WATER, AIR)
+    assert face_visible(TALL_GRASS, TALL_GRASS)
+    assert face_visible(LEAVES_OAK, LEAVES_OAK)
+    assert !face_visible(LEAVES_OAK, STONE)
+}
+
+test "textures per face" {
+    assert tex(GRASS, 0) == T_GRASS_TOP
+    assert tex(GRASS, 1) == T_DIRT
+    assert tex(GRASS, 3) == T_GRASS_SIDE
+    assert tex(LOG_OAK, 0) == T_LOG_TOP
+    assert tex(LOG_OAK, 2) == T_LOG_SIDE
+    assert tex(STONE, 5) == T_STONE
+    assert tex(CACTUS, 0) == T_CACTUS_TOP
+}
+
+test "opacity ordering" {
+    assert opacity(AIR) == 0
+    assert opacity(STONE) == 15
+    assert opacity(WATER) > 0 && opacity(WATER) < 15
+    assert opacity(TORCH) == 0
+}

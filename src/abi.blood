@@ -1,0 +1,476 @@
+/// The WebAssembly ABI. Every entry point is i32/f32 only (no BigInt in the
+/// hot path). The game state lives in one heap box identified by an i32 handle.
+namespace bc.abi
+
+/// Everything the browser does for the game.
+extern service Host {
+    /// Upload the generated texture array (RGBA8, layer-major).
+    fn tex_upload(data: [u8], size: i32, layers: i32) = "host_tex_upload"
+    /// Set camera + environment uniforms for the frame.
+    fn frame_begin(cam: [f32], env: [f32]) = "host_frame_begin"
+    /// Draw one chunk mesh. `verts` is 20-byte interleaved vertices.
+    fn draw(cx: i32, cz: i32, kind: i32, verts: [u8], idx: [u32], ver: i32) = "host_draw"
+    /// Report stats to the overlay and finish the frame.
+    fn frame_end(stats: [f32]) = "host_frame_end"
+    fn sfx(id: i32, gain: f32, pitch: f32) = "host_sfx"
+    fn save(data: [u8]) = "host_save"
+    fn load(out: [u8]) -> i32 = "host_load"
+    fn toast(msg: [u8]) = "host_toast"
+}
+
+pub const SAVE_MAGIC: u32 = 0x54464342 // "BCFT"
+
+/// Box handles are opaque 64-bit tokens: they cross the ABI as i64 and JS holds
+/// them as BigInt.
+fn handle(h: i64) -> u64 { h.to_u64() }
+
+@export("blood_textures")
+pub fn textures(mut out: [u8]) -> i32 {
+    let src: Vec<u8> = bc.textures.build()
+    let n: u64 = if src.len() < out.len() { src.len() } else { out.len() }
+    std.slice.copy_bytes(mut out[0..n], src.view_of()[0..n])
+    n.to_i32()
+}
+
+@export("blood_texture_bytes")
+pub fn texture_bytes() -> i32 { bc.textures.BYTES.to_i32() }
+
+@export("blood_texture_size")
+pub fn texture_size() -> i32 { bc.textures.SIZE.to_i32() }
+
+@export("blood_texture_layers")
+pub fn texture_layers() -> i32 { bc.textures.LAYERS.to_i32() }
+
+/// Create the game. Returns a handle, or 0 when allocation fails.
+@export("blood_init")
+pub fn init(seed: i32) -> i64 {
+    let g: bc.game.Game = bc.game.Game.new(seed.to_u32())
+    match std.hot.try_box_new(move g) {
+        .Ok(h) => h.to_i64(),
+        .Err(_) => 0,
+    }
+}
+
+/// Generate + light + mesh the area around the player immediately, place the
+/// player on the ground and upload the textures. Runs behind the loading screen.
+@export("blood_start")
+pub fn start(h: i64, radius: i32) -> i32 {
+    provide { Host } {
+        std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+            g.init_area(radius)
+            g.spawn()
+            let tex: Vec<u8> = Vec.filled<u8>(bc.textures.BYTES.to_u64(), 0)
+            let dst = tex.items.slice_mut(0, bc.textures.BYTES.to_u64())
+            let _ = textures(mut dst)
+            Host.tex_upload(tex.view_of(), bc.textures.SIZE.to_i32(), bc.textures.LAYERS.to_i32())
+            g.st.chunks = g.world.chunks.len().to_u32()
+            g.st.chunks.to_i32()
+        } ?? -1
+    }
+}
+
+/// Advance the simulation. `keys` is a bitmask, `action` is 1=place 2=break.
+@export("blood_tick")
+pub fn tick(h: i64, dt: f32, keys: i32, mdx: f32, mdy: f32, mine: i32, action: i32, slot: i32) -> i32 {
+    provide { Host } {
+        std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+            g.slot = if slot < 0 { 0 } else { if slot > 8 { 8 } else { slot } }
+            let sens: f32 = 0.0022
+            g.pl.yaw = g.pl.yaw - mdx * sens
+            g.pl.pitch = g.pl.pitch - mdy * sens
+            if g.pl.pitch > 1.5533 { g.pl.pitch = 1.5533 }
+            if g.pl.pitch < -1.5533 { g.pl.pitch = -1.5533 }
+            while g.pl.yaw > 6.28318 { g.pl.yaw -= 6.28318 }
+            while g.pl.yaw < 0.0 { g.pl.yaw += 6.28318 }
+
+            let inp: bc.game.Input = bc.game.Input {
+                fwd: (if keys & 1 != 0 { 1.0 } else { 0.0 })
+                    - (if keys & 2 != 0 { 1.0 } else { 0.0 }),
+                strafe: (if keys & 8 != 0 { 1.0 } else { 0.0 })
+                    - (if keys & 4 != 0 { 1.0 } else { 0.0 }),
+                jump: keys & 16 != 0,
+                crouch: keys & 32 != 0,
+                sprint: keys & 64 != 0,
+                fly_toggle: keys & 128 != 0,
+            }
+            g.update(dt, inp, mine != 0)
+            if action == 1 {
+                g.place_target()
+                Host.sfx(1, 0.4, 1.0)
+            } else if action == 2 {
+                g.break_target()
+                Host.sfx(2, 0.4, 1.0)
+            }
+            g.st.pending.to_i32()
+        } ?? -1
+    }
+}
+
+/// Render pass: emits the uniforms and one draw call per chunk mesh.
+@export("blood_render")
+pub fn render(h: i64) -> i32 {
+    provide { Host } {
+        std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+            let cam: [f32; 8] = [
+                g.pl.x,
+                g.pl.y + bc.game.EYE + g.pl.bob.sin() * 0.045,
+                g.pl.z,
+                g.pl.yaw,
+                g.pl.pitch,
+                if g.pl.sprinting { 1.10 } else { 1.0 },
+                g.pl.bob,
+                if g.pl.head_in_water { 1.0 } else { 0.0 },
+            ]
+            // day 0.25 = sunrise, 0.5 = noon, 0.75 = sunset.
+            let day: f32 = g.st.day
+            let (sd, cd) = (day * 6.28318).sin_cos()
+            let sun_y: f32 = -cd
+            let sun_x: f32 = -sd * 0.82
+            let sun_z: f32 = -sd * 0.30
+            let daylight: f32 = bc.math.clamp(sun_y * 2.05 + 0.16, 0.06, 1.0)
+            let dist: f32 = g.render_dist.to_f32() * 16.0
+            let env: [f32; 8] = [
+                day,
+                daylight,
+                dist * 0.5,
+                dist * 0.95,
+                sun_x,
+                sun_y,
+                sun_z,
+                g.st.mining,
+            ]
+            Host.frame_begin(cam, env)
+
+            let drawn: u32 = 0
+            let drawn = drawn
+            let kind: i32 = 0
+            let kind = kind
+            while kind < 3 {
+                let i: u64 = 0
+                while i < g.world.chunks.len() {
+                    let cx: i32 = g.world.chunks[i].cx
+                    let cz: i32 = g.world.chunks[i].cz
+                    if kind == 0 {
+                        let m: bc.mesh.Mesh = g.world.chunks[i].mesh_solid
+                        if m.vcount > 0 {
+                            Host.draw(cx, cz, 0, m.verts.view_of(), m.idx.view_of(), m.ver.to_i32())
+                            drawn += m.quads
+                        }
+                    } else if kind == 1 {
+                        let m: bc.mesh.Mesh = g.world.chunks[i].mesh_cut
+                        if m.vcount > 0 {
+                            Host.draw(cx, cz, 1, m.verts.view_of(), m.idx.view_of(), m.ver.to_i32())
+                            drawn += m.quads
+                        }
+                    } else {
+                        let m: bc.mesh.Mesh = g.world.chunks[i].mesh_water
+                        if m.vcount > 0 {
+                            Host.draw(cx, cz, 2, m.verts.view_of(), m.idx.view_of(), m.ver.to_i32())
+                            drawn += m.quads
+                        }
+                    }
+                    i += 1
+                }
+                kind += 1
+            }
+            g.st.drawn_quads = drawn
+
+            let stats: [f32; 20] = [
+                g.st.chunks.to_f32(),
+                g.st.drawn_quads.to_f32(),
+                g.pl.x,
+                g.pl.y,
+                g.pl.z,
+                g.pl.yaw,
+                g.pl.pitch,
+                g.st.biome.to_f32(),
+                g.st.target.to_f32(),
+                if g.st.has_target { 1.0 } else { 0.0 },
+                g.st.mining,
+                g.st.pending.to_f32(),
+                if g.pl.on_ground { 1.0 } else { 0.0 },
+                if g.pl.flying { 1.0 } else { 0.0 },
+                if g.pl.in_water { 1.0 } else { 0.0 },
+                g.st.day,
+                g.tx.to_f32(),
+                g.ty.to_f32(),
+                g.tz.to_f32(),
+                g.slot.to_f32(),
+            ]
+            Host.frame_end(stats)
+            drawn.to_i32()
+        } ?? -1
+    }
+}
+
+/// Block id held in the given hotbar slot.
+@export("blood_hotbar")
+pub fn hotbar(h: i64, slot: i32) -> i32 {
+    std.hot.try_with_box<bc.game.Game, i32>(handle(h)) { g: bc.game.Game =>
+        let s: i32 = if slot < 0 { 0 } else { if slot > 8 { 8 } else { slot } }
+        g.hotbar[s.to_u64()].to_i32()
+    } ?? 0
+}
+
+/// Copy a block's display name into `out` (UTF-8), returning its length.
+@export("blood_block_name")
+pub fn block_name(id: i32, mut out: [u8]) -> i32 {
+    let nm: str = bc.blocks.name((if id < 0 { 0 } else { id }).to_u8())
+    let bs: Vec<u8> = Vec.new<u8>()
+    bs.push_str(nm)
+    let n: u64 = if bs.len() < out.len() { bs.len() } else { out.len() }
+    std.slice.copy_bytes(mut out[0..n], bs.view_of()[0..n])
+    n.to_i32()
+}
+
+/// Copy a biome's display name into `out`.
+@export("blood_biome_name")
+pub fn biome_name(id: i32, mut out: [u8]) -> i32 {
+    let nm: str = bc.worldgen.biome_name((if id < 0 { 0 } else { id }).to_u8())
+    let bs: Vec<u8> = Vec.new<u8>()
+    bs.push_str(nm)
+    let n: u64 = if bs.len() < out.len() { bs.len() } else { out.len() }
+    std.slice.copy_bytes(mut out[0..n], bs.view_of()[0..n])
+    n.to_i32()
+}
+
+/// Point the camera (used by shortcuts and the automated tester).
+@export("blood_look")
+pub fn look(h: i64, yaw: f32, pitch: f32) -> i32 {
+    std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+        g.pl.yaw = yaw
+        g.pl.pitch = if pitch > 1.5533 {
+            1.5533
+        } else if pitch < -1.5533 {
+            -1.5533
+        } else {
+            pitch
+        }
+        1
+    } ?? -1
+}
+
+/// Read a block id (used by the automated tester and the debug panel).
+/// Build a flat showcase arena with one of every block, a pond, a torch-lit
+/// alcove and a small tree. Used by the visual tester page.
+@export("blood_demo")
+pub fn demo(h: i64) -> i32 {
+    provide { Host } {
+        std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+            g.world = bc.chunk.World.new(g.seed)
+            g.do_stream = false
+            let cx: i32 = 0
+            while cx < 3 {
+                let cz: i32 = 0
+                while cz < 2 {
+                    bc.chunk.World.insert(mut g.world, bc.chunk.Chunk.new(cx, cz))
+                    let lx: i32 = 0
+                    while lx < 16 {
+                        let lz: i32 = 0
+                        while lz < 16 {
+                            g.world.set(cx * 16 + lx, 64, cz * 16 + lz, bc.blocks.STONE)
+                            lz += 1
+                        }
+                        lx += 1
+                    }
+                    cz += 1
+                }
+                cx += 1
+            }
+            // Every block id, laid out in two display rows.
+            let i: i32 = 1
+            while i < bc.blocks.COUNT.to_i32() {
+                let n: i32 = i - 1
+                let x: i32 = 2 + (n % 15) * 3
+                let z: i32 = 4 + if n < 15 { 0 } else { 6 }
+                g.world.set(x, 65, z, i.to_u8())
+                i += 1
+            }
+            // A pond, torches and a small tree, written straight into the chunks.
+            let x: i32 = 0
+            while x < 10 {
+                let z: i32 = 0
+                while z < 6 {
+                    g.world.set(18 + x, 64, 2 + z, bc.blocks.WATER)
+                    z += 1
+                }
+                x += 1
+            }
+            g.world.set(4, 66, 13, bc.blocks.TORCH)
+            g.world.set(6, 65, 13, bc.blocks.TORCH)
+            let y: i32 = 0
+            while y < 5 {
+                g.world.set(30, 65 + y, 13, bc.blocks.LOG_OAK)
+                y += 1
+            }
+            let lx: i32 = -2
+            while lx <= 2 {
+                let lz: i32 = -2
+                while lz <= 2 {
+                    let ly: i32 = 4
+                    while ly < 7 {
+                        g.world.set(30 + lx, 65 + ly, 13 + lz, bc.blocks.LEAVES_OAK)
+                        ly += 1
+                    }
+                    lz += 1
+                }
+                lx += 1
+            }
+            // Relight + mesh the arena.
+            let cx2: i32 = 0
+            while cx2 < 3 {
+                let cz2: i32 = 0
+                while cz2 < 2 {
+                    g.light_and_mesh(cx2, cz2)
+                    cz2 += 1
+                }
+                cx2 += 1
+            }
+            // Overview camera: the whole arena sits in the lower half of the frame.
+            g.pl.x = 24.0
+            g.pl.y = 71.5
+            g.pl.z = 27.5
+            g.pl.yaw = 0.0
+            g.pl.pitch = -0.42
+            g.pl.flying = true
+            g.do_stream = true
+            g.st.chunks = g.world.chunks.len().to_u32()
+            g.st.pending = 0
+            1
+        } ?? -1
+    }
+}
+
+@export("blood_block_at")
+pub fn block_at(h: i64, x: i32, y: i32, z: i32) -> i32 {
+    std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+        g.world.get(x, y, z).to_i32()
+    } ?? -1
+}
+
+@export("blood_view_dist")
+pub fn view_dist(h: i64, dist: i32) -> i32 {
+    std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+        g.render_dist = if dist < 2 { 2 } else { if dist > 24 { 24 } else { dist } }
+        g.render_dist
+    } ?? -1
+}
+
+@export("blood_budget")
+pub fn budget(h: i64, gen: i32, mesh: i32) -> i32 {
+    std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+        g.gen_budget = if gen < 0 { 0 } else { gen }
+        g.mesh_budget = if mesh < 0 { 0 } else { mesh }
+        g.gen_budget + g.mesh_budget
+    } ?? -1
+}
+
+@export("blood_teleport")
+pub fn teleport(h: i64, x: f32, y: f32, z: f32) -> i32 {
+    std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+        g.pl.x = x
+        g.pl.y = y
+        g.pl.z = z
+        g.pl.vx = 0.0
+        g.pl.vy = 0.0
+        g.pl.vz = 0.0
+        g.spawn()
+        1
+    } ?? -1
+}
+
+@export("blood_set_time")
+pub fn set_time(h: i64, day: f32) -> i32 {
+    std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+        let d: f32 = if day < 0.0 { 0.0 } else { if day >= 1.0 { 0.999 } else { day } }
+        g.time = d * bc.game.DAY_LENGTH
+        g.st.day = d
+        1
+    } ?? -1
+}
+
+/// Serialise seed, player state, clock and every block edit the player made.
+@export("blood_save")
+pub fn save_game(h: i64) -> i32 {
+    provide { Host } {
+        std.hot.try_with_box<bc.game.Game, i32>(handle(h)) { g: bc.game.Game =>
+            let buf: Vec<u8> = Vec.new<u8>()
+            buf.push_u32_le(SAVE_MAGIC)
+            buf.push_u32_le(2)
+            buf.push_u32_le(g.seed)
+            buf.push_u32_le(g.time.to_bits())
+            buf.push_u32_le(g.pl.x.to_bits())
+            buf.push_u32_le(g.pl.y.to_bits())
+            buf.push_u32_le(g.pl.z.to_bits())
+            buf.push_u32_le(g.pl.yaw.to_bits())
+            buf.push_u32_le(g.pl.pitch.to_bits())
+            buf.push_u32_le(if g.pl.flying { 1u32 } else { 0u32 })
+            buf.push_u32_le(g.edits.len().to_u32())
+            let i: u64 = 0
+            while i < g.edits.len() {
+                buf.push_u32_le(g.edits[i].to_u32())
+                i += 1
+            }
+            Host.save(buf.view_of())
+            buf.len().to_i32()
+        } ?? -1
+    }
+}
+
+/// Restore a save into the running game. Returns 1 on success.
+@export("blood_load")
+pub fn load_game(h: i64) -> i32 {
+    provide { Host } {
+        std.hot.try_with_box_mut<bc.game.Game, i32>(handle(h)) { mut g: bc.game.Game =>
+            let cap: u64 = 256 * 1024
+            let out: Vec<u8> = Vec.filled<u8>(cap, 0)
+            let dst = out.items.slice_mut(0, cap)
+            let n: i32 = Host.load(dst)
+            if n < 44 { return 0 }
+            if std.bytes.load_u32_le(out.view_of(), 0) != SAVE_MAGIC { return 0 }
+            if std.bytes.load_u32_le(out.view_of(), 4) != 2 { return 0 }
+            g.seed = std.bytes.load_u32_le(out.view_of(), 8)
+            g.time = f32.from_bits(std.bytes.load_u32_le(out.view_of(), 12))
+            g.pl.x = f32.from_bits(std.bytes.load_u32_le(out.view_of(), 16))
+            g.pl.y = f32.from_bits(std.bytes.load_u32_le(out.view_of(), 20))
+            g.pl.z = f32.from_bits(std.bytes.load_u32_le(out.view_of(), 24))
+            g.pl.yaw = f32.from_bits(std.bytes.load_u32_le(out.view_of(), 28))
+            g.pl.pitch = f32.from_bits(std.bytes.load_u32_le(out.view_of(), 32))
+            g.pl.flying = std.bytes.load_u32_le(out.view_of(), 36) != 0
+            let count: u32 = std.bytes.load_u32_le(out.view_of(), 40)
+            let total: u32 = (n.to_u32() - 44) / 16
+            let use: u32 = if count < total { count } else { total }
+            g.edits.clear()
+            let i: u32 = 0
+            while i < use {
+                let base: u64 = (44 + i * 16).to_u64()
+                g.edits.push(std.bytes.load_u32_le(out.view_of(), base).to_i32())
+                g.edits.push(std.bytes.load_u32_le(out.view_of(), base + 4).to_i32())
+                g.edits.push(std.bytes.load_u32_le(out.view_of(), base + 8).to_i32())
+                g.edits.push(std.bytes.load_u32_le(out.view_of(), base + 12).to_i32())
+                i += 1
+            }
+            1
+        } ?? -1
+    }
+}
+
+test "save header round trips through the byte helpers" {
+    let buf: Vec<u8> = Vec.new<u8>()
+    buf.push_u32_le(SAVE_MAGIC)
+    buf.push_u32_le(7)
+    let one: f32 = 1.5
+    buf.push_u32_le(one.to_bits())
+    assert std.bytes.load_u32_le(buf.view_of(), 0) == SAVE_MAGIC
+    assert std.bytes.load_u32_le(buf.view_of(), 4) == 7
+    assert f32.from_bits(std.bytes.load_u32_le(buf.view_of(), 8)) == 1.5
+}
+
+test "block names copy out as UTF-8" {
+    let buf: Vec<u8> = Vec.filled<u8>(32, 0)
+    let dst = buf.items.slice_mut(0, 32)
+    let n: i32 = block_name(bc.blocks.STONE.to_i32(), mut dst)
+    assert n > 0
+    let s: str = buf.to_str_range(0, n.to_u64()) ?? ""
+    assert s == "stone"
+}

@@ -1,4 +1,7 @@
 node_modules/
-npm-debug.log*
-.env
-*.log
+target/
+build/
+*.o
+*.bc
+/tmp/
+.DS_Store

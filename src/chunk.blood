@@ -1,0 +1,354 @@
+/// Chunk storage and the chunk table. A chunk is a 16 x 128 x 16 column of
+/// blocks with per-block sky light, block light and a height map. Chunks live
+/// in one flat `Vec` with a key -> index map and a one-entry lookup cache,
+/// which is what keeps the light flood fill and physics cheap.
+namespace bc.chunk
+
+pub const CX: u32 = 16
+pub const CY: u32 = 128
+pub const CZ: u32 = 16
+pub const BLOCKS: u32 = CX * CY * CZ
+pub const SEA_LEVEL: i32 = 62
+pub const MAX_Y: i32 = 127
+
+// Chunk lifecycle.
+pub const ST_EMPTY: u8 = 0
+pub const ST_TERRAIN: u8 = 1
+pub const ST_POPULATED: u8 = 2
+
+pub fn idx(x: u32, y: u32, z: u32) -> u64 { ((y << 8) | (z << 4) | x).to_u64() }
+
+pub fn idx_i(x: i32, y: i32, z: i32) -> u64 {
+    ((y.to_u32() << 8) | (z.to_u32() << 4) | x.to_u32()).to_u64()
+}
+
+pub fn key_of(cx: i32, cz: i32) -> i64 {
+    (cx.to_i64() << 32) ^ (cz.to_i64() & 0xffffffff)
+}
+
+pub struct Chunk {
+    pub cx: i32
+    pub cz: i32
+    pub blocks: Vec<u8>
+    pub sky: Vec<u8>
+    pub blight: Vec<u8>
+    /// Highest non-air block per column, y in 0..128 (persisted as u8).
+    pub height: Vec<u8>
+    pub mesh_solid: bc.mesh.Mesh
+    pub mesh_cut: bc.mesh.Mesh
+    pub mesh_water: bc.mesh.Mesh
+    pub state: u8
+    pub biome: u8
+    pub dirty: bool
+    /// Highest non-air y in the whole chunk, 0 when empty.
+    pub max_y: u8,
+}
+
+pub fn Chunk.new(cx: i32, cz: i32) -> Chunk {
+    let n: u64 = BLOCKS.to_u64()
+    Chunk {
+        cx,
+        cz,
+        blocks: Vec.filled<u8>(n, 0),
+        sky: Vec.filled<u8>(n, 0),
+        blight: Vec.filled<u8>(n, 0),
+        height: Vec.filled<u8>(256, 0),
+        mesh_solid: bc.mesh.Mesh.new(),
+        mesh_cut: bc.mesh.Mesh.new(),
+        mesh_water: bc.mesh.Mesh.new(),
+        state: ST_EMPTY,
+        biome: 2,
+        dirty: true,
+        max_y: 0,
+    }
+}
+
+pub fn Chunk.recompute_height(mut c: Chunk) {
+    let maxy: i32 = 0
+    let x: u32 = 0
+    while x < CX {
+        let z: u32 = 0
+        while z < CZ {
+            let h: i32 = 0
+            let h = h
+            let y: i32 = MAX_Y
+            let y = y
+            while y >= 0 {
+                let b: u8 = c.blocks[idx(x, y.to_u32(), z)]
+                if b != bc.blocks.AIR { break }
+                y -= 1
+            }
+            let top: i32 = if y < 0 { 0 } else { y }
+            c.height[(z * 16 + x).to_u64()] = top.to_u8()
+            if top > maxy { maxy = top }
+            z += 1
+        }
+        x += 1
+    }
+    c.max_y = maxy.to_u8()
+}
+
+pub fn Chunk.height_at(c: Chunk, x: u32, z: u32) -> i32 {
+    c.height[(z * 16 + x).to_u64()].to_i32()
+}
+
+/// Section index of a vertical slice, used for mesh granularity stats.
+pub fn section_of(y: i32) -> i32 { y >> 4 }
+
+pub struct World {
+    pub seed: u32,
+    pub chunks: Vec<Chunk>,
+    pub index: Map<i64, u32>,
+    pub last_key: i64,
+    pub last_idx: i32,
+    pub mesh_budget: i32,
+}
+
+pub fn World.new(seed: u32) -> World {
+    World {
+        seed,
+        chunks: Vec.new<Chunk>(),
+        index: Map.new<i64, u32>(),
+        last_key: 0,
+        last_idx: -1,
+        mesh_budget: 0,
+    }
+}
+
+pub fn World.count(w: World) -> u64 { w.chunks.len() }
+
+pub fn World.loaded(w: World, cx: i32, cz: i32) -> bool {
+    w.index.contains(key_of(cx, cz))
+}
+
+/// Chunk index for (cx, cz) with a one-entry cache; `-1` when not loaded.
+@overflow(wrap)
+pub fn World.find(mut w: World, cx: i32, cz: i32) -> i32 {
+    let k: i64 = key_of(cx, cz)
+    if w.last_idx >= 0 && w.last_key == k { return w.last_idx }
+    let found: i32 = match w.index.get_view(k) {
+        .Some(v) => v.to_i32(),
+        .None => -1,
+    }
+    if found >= 0 {
+        w.last_key = k
+        w.last_idx = found
+    }
+    found
+}
+
+pub fn World.insert(mut w: World, move c: Chunk) {
+    let cx: i32 = c.cx
+    let cz: i32 = c.cz
+    let k: i64 = key_of(cx, cz)
+    let ci: u32 = w.chunks.len().to_u32()
+    w.chunks.push(move c)
+    let _ = w.index.put(k, ci)
+    w.last_key = k
+    w.last_idx = ci.to_i32()
+}
+
+pub fn World.remove(mut w: World, cx: i32, cz: i32) -> bool {
+    let k: i64 = key_of(cx, cz)
+    let ci: u32 = match w.index.get_view(k) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let last: u64 = w.chunks.len() - 1
+    let _ = w.index.remove(k)
+    if ci.to_u64() == last {
+        let _ = try w.chunks.pop()
+    } else {
+        let _ = try w.chunks.swap_remove(ci.to_u64())
+        let moved_cx: i32 = w.chunks[ci.to_u64()].cx
+        let moved_cz: i32 = w.chunks[ci.to_u64()].cz
+        let _ = w.index.put(key_of(moved_cx, moved_cz), ci)
+    }
+    w.last_idx = -1
+    true
+}
+
+/// Block id at world coordinates; air outside the vertical range or when the
+/// chunk is not loaded.
+@overflow(wrap)
+pub fn World.get(mut w: World, x: i32, y: i32, z: i32) -> u8 {
+    if y < 0 || y > MAX_Y { return bc.blocks.AIR }
+    let cx: i32 = x >> 4
+    let cz: i32 = z >> 4
+    let ci: i32 = w.find(cx, cz)
+    if ci < 0 { return bc.blocks.AIR }
+    let lx: u32 = (x & 15).to_u32()
+    let lz: u32 = (z & 15).to_u32()
+    w.chunks[ci.to_u64()].blocks[idx(lx, y.to_u32(), lz)]
+}
+
+/// Block id, treating unloaded chunks as solid stone so nothing renders a wall.
+@overflow(wrap)
+pub fn World.get_or_solid(mut w: World, x: i32, y: i32, z: i32) -> u8 {
+    if y < 0 { return bc.blocks.BEDROCK }
+    if y > MAX_Y { return bc.blocks.AIR }
+    let cx: i32 = x >> 4
+    let cz: i32 = z >> 4
+    let ci: i32 = w.find(cx, cz)
+    if ci < 0 { return bc.blocks.STONE }
+    let lx: u32 = (x & 15).to_u32()
+    let lz: u32 = (z & 15).to_u32()
+    w.chunks[ci.to_u64()].blocks[idx(lx, y.to_u32(), lz)]
+}
+
+@overflow(wrap)
+pub fn World.set(mut w: World, x: i32, y: i32, z: i32, id: u8) {
+    if y < 0 || y > MAX_Y { return }
+    let cx: i32 = x >> 4
+    let cz: i32 = z >> 4
+    let ci: i32 = w.find(cx, cz)
+    if ci < 0 { return }
+    let lx: u32 = (x & 15).to_u32()
+    let lz: u32 = (z & 15).to_u32()
+    let i: u64 = idx(lx, y.to_u32(), lz)
+    w.chunks[ci.to_u64()].blocks[i] = id
+    let hi: u64 = (lz * 16 + lx).to_u64()
+    let old_h: i32 = w.chunks[ci.to_u64()].height[hi].to_i32()
+    if id != bc.blocks.AIR {
+        if y > old_h {
+            w.chunks[ci.to_u64()].height[hi] = y.to_u8()
+            if y > w.chunks[ci.to_u64()].max_y.to_i32() {
+                w.chunks[ci.to_u64()].max_y = y.to_u8()
+            }
+        }
+    } else if y == old_h {
+        // Column got shorter; walk down to the new top.
+        let ny: i32 = y - 1
+        let ny = ny
+        while ny >= 0 {
+            if w.chunks[ci.to_u64()].blocks[idx(lx, ny.to_u32(), lz)] != bc.blocks.AIR {
+                break
+            }
+            ny -= 1
+        }
+        w.chunks[ci.to_u64()].height[hi] = if ny < 0 { 0 } else { ny.to_u8() }
+    }
+    w.chunks[ci.to_u64()].dirty = true
+}
+
+@overflow(wrap)
+pub fn World.sky(mut w: World, x: i32, y: i32, z: i32) -> u8 {
+    if y < 0 || y > MAX_Y { return 0 }
+    let ci: i32 = w.find(x >> 4, z >> 4)
+    if ci < 0 { return 0 }
+    let lx: u32 = (x & 15).to_u32()
+    let lz: u32 = (z & 15).to_u32()
+    w.chunks[ci.to_u64()].sky[idx(lx, y.to_u32(), lz)]
+}
+
+@overflow(wrap)
+pub fn World.set_sky(mut w: World, x: i32, y: i32, z: i32, v: u8) {
+    if y < 0 || y > MAX_Y { return }
+    let ci: i32 = w.find(x >> 4, z >> 4)
+    if ci < 0 { return }
+    let lx: u32 = (x & 15).to_u32()
+    let lz: u32 = (z & 15).to_u32()
+    let i: u64 = idx(lx, y.to_u32(), lz)
+    w.chunks[ci.to_u64()].sky[i] = v
+}
+
+@overflow(wrap)
+pub fn World.blight(mut w: World, x: i32, y: i32, z: i32) -> u8 {
+    if y < 0 || y > MAX_Y { return 0 }
+    let ci: i32 = w.find(x >> 4, z >> 4)
+    if ci < 0 { return 0 }
+    let lx: u32 = (x & 15).to_u32()
+    let lz: u32 = (z & 15).to_u32()
+    w.chunks[ci.to_u64()].blight[idx(lx, y.to_u32(), lz)]
+}
+
+@overflow(wrap)
+pub fn World.set_blight(mut w: World, x: i32, y: i32, z: i32, v: u8) {
+    if y < 0 || y > MAX_Y { return }
+    let ci: i32 = w.find(x >> 4, z >> 4)
+    if ci < 0 { return }
+    let lx: u32 = (x & 15).to_u32()
+    let lz: u32 = (z & 15).to_u32()
+    let i: u64 = idx(lx, y.to_u32(), lz)
+    w.chunks[ci.to_u64()].blight[i] = v
+}
+
+pub fn World.mark_dirty(mut w: World, cx: i32, cz: i32) {
+    let ci: i32 = w.find(cx, cz)
+    if ci >= 0 { w.chunks[ci.to_u64()].dirty = true }
+}
+
+/// Highest solid block in a column (0 when the column is empty).
+@overflow(wrap)
+pub fn World.height(mut w: World, x: i32, z: i32) -> i32 {
+    let ci: i32 = w.find(x >> 4, z >> 4)
+    if ci < 0 { return 0 }
+    let lx: u32 = (x & 15).to_u32()
+    let lz: u32 = (z & 15).to_u32()
+    w.chunks[ci.to_u64()].height[(lz * 16 + lx).to_u64()].to_i32()
+}
+
+test "chunk keys are unique per column" {
+    assert key_of(0, 0) != key_of(1, 0)
+    assert key_of(0, 0) != key_of(0, 1)
+    assert key_of(-1, -1) == key_of(-1, -1)
+    assert key_of(-3, 7) != key_of(7, -3)
+}
+
+test "world stores and reads blocks" {
+    let w: World = World.new(1234)
+    assert !w.loaded(0, 0)
+    World.insert(mut w, Chunk.new(0, 0))
+    assert w.loaded(0, 0)
+    assert w.get(0, 10, 0) == bc.blocks.AIR
+    w.set(3, 64, 5, bc.blocks.STONE)
+    assert w.get(3, 64, 5) == bc.blocks.STONE
+    assert w.height(3, 5) == 64
+    w.set(3, 64, 5, bc.blocks.AIR)
+    assert w.get(3, 64, 5) == bc.blocks.AIR
+    assert w.height(3, 5) == 0
+}
+
+test "negative coordinates map to the right chunk" {
+    let w: World = World.new(7)
+    World.insert(mut w, Chunk.new(-1, -1))
+    w.set(-1, 40, -1, bc.blocks.DIRT)
+    assert w.get(-1, 40, -1) == bc.blocks.DIRT
+    w.set(-16, 40, -16, bc.blocks.SAND)
+    assert w.get(-16, 40, -16) == bc.blocks.SAND
+    assert w.get(-17, 40, -1) == bc.blocks.AIR
+    assert w.height(-1, -1) == 40
+}
+
+test "unloaded chunks read as stone for meshing" {
+    let w: World = World.new(3)
+    assert w.get_or_solid(100, 50, 100) == bc.blocks.STONE
+    assert w.get(100, 50, 100) == bc.blocks.AIR
+    assert w.get_or_solid(0, -1, 0) == bc.blocks.BEDROCK
+    assert w.get_or_solid(0, 200, 0) == bc.blocks.AIR
+}
+
+test "light arrays round trip" {
+    let w: World = World.new(9)
+    World.insert(mut w, Chunk.new(2, 3))
+    w.set_sky(32, 70, 48, 15)
+    w.set_blight(32, 70, 48, 9)
+    assert w.sky(32, 70, 48) == 15
+    assert w.blight(32, 70, 48) == 9
+    assert w.sky(32, 71, 48) == 0
+}
+
+test "insert and remove keep the index consistent" {
+    let w: World = World.new(11)
+    World.insert(mut w, Chunk.new(0, 0))
+    World.insert(mut w, Chunk.new(1, 0))
+    World.insert(mut w, Chunk.new(2, 0))
+    assert World.count(w) == 3
+    assert w.get(20, 5, 0) == bc.blocks.AIR
+    w.set(20, 5, 0, bc.blocks.SAND)
+    assert w.remove(0, 0)
+    assert !w.loaded(0, 0)
+    assert w.loaded(1, 0) && w.loaded(2, 0)
+    assert w.get(20, 5, 0) == bc.blocks.SAND
+    assert World.count(w) == 2
+}
