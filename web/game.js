@@ -101,7 +101,8 @@ void main() {
           : vec3(0.0, 0.0, -1.0);
 
   float ndl  = max(dot(nv, uSun), 0.0);
-  float skyL = (0.072 + 0.928 * pow(sky, 1.28)) * uDaylight;
+  // Moonlight floor: the world stays readable at dusk instead of going black.
+  float skyL = (0.072 + 0.928 * pow(sky, 1.28)) * mix(0.24, 1.0, uDaylight);
   float blkL = pow(blk, 1.22) * 1.12;
   float lum  = max(skyL, blkL) + 0.15 * ndl * uDaylight;
   float aoF  = mix(0.50, 1.0, ao / 3.0);
