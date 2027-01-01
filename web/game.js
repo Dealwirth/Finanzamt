@@ -1014,10 +1014,17 @@ function buildTouchUi() {
     color: #fff; background: rgba(20,24,30,.42); border: 2px solid rgba(255,255,255,.3);
     touch-action: none; -webkit-tap-highlight-color: transparent; }
   .tbtn.on { background: rgba(90,180,255,.55); border-color: #cfe9ff; }
-  #bJump { bottom: calc(max(18px, env(safe-area-inset-bottom)) + 86px); }
-  #bDig  { bottom: max(18px, env(safe-area-inset-bottom)); right: calc(max(18px, env(safe-area-inset-right)) + 86px); }
-  #bPlace{ bottom: max(18px, env(safe-area-inset-bottom)); }
-  #bFly  { bottom: calc(max(18px, env(safe-area-inset-bottom)) + 172px); }
+  /* Buttons sit in an arc above the hotbar so nothing overlaps it. */
+  #bDig  { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 74px); right: max(18px, env(safe-area-inset-right)); }
+  #bPlace{ bottom: calc(max(12px, env(safe-area-inset-bottom)) + 74px); right: calc(max(18px, env(safe-area-inset-right)) + 84px); }
+  #bJump { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 158px); right: max(18px, env(safe-area-inset-right)); }
+  #bFly  { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 242px); right: max(18px, env(safe-area-inset-right)); }
+  @media (pointer: coarse) {
+    #hotbar { bottom: max(6px, env(safe-area-inset-bottom)); gap: 3px; padding: 4px; }
+    #hotbar > * { width: 36px !important; height: 36px !important; }
+    #hint { display: none; }
+    #debug { font-size: 10px; line-height: 1.25; opacity: .8; }
+  }
   @media (max-height: 460px) {
     #stick { width: 108px; height: 108px; }
     .tbtn { width: 62px; height: 62px; font-size: 26px; }
