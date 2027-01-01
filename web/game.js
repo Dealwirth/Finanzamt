@@ -988,19 +988,145 @@ document.addEventListener('pointerlockchange', () => {
   }
 });
 
-// Touch: drag to look, on-screen sticks are out of scope, but tapping places.
-let touchLast = null;
-canvas.addEventListener('touchstart', (e) => {
-  touchLast = e.touches[0] ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
-}, { passive: true });
-canvas.addEventListener('touchmove', (e) => {
-  const t = e.touches[0];
-  if (!t || !touchLast) return;
-  mouseDx += (t.clientX - touchLast.x) * 1.6;
-  mouseDy += (t.clientY - touchLast.y) * 1.6;
-  touchLast = { x: t.clientX, y: t.clientY };
-}, { passive: true });
-canvas.addEventListener('touchend', () => { touchLast = null; }, { passive: true });
+// ── touch controls (mobile) ─────────────────────────────────────────────────
+// Left thumb: virtual stick for movement (push to the rim to sprint).
+// Right thumb: drag anywhere to look. Four buttons: jump, fly, dig, place.
+const TOUCH = (window.matchMedia && matchMedia('(pointer: coarse)').matches)
+  || (navigator.maxTouchPoints || 0) > 0;
+let stickTouch = null, lookTouch = null, stickVec = { x: 0, y: 0 };
+let touchMine = false, touchPlace = 0;
+
+function buildTouchUi() {
+  const css = document.createElement('style');
+  css.textContent = `
+  #touchui { position: fixed; inset: 0; pointer-events: none; z-index: 30;
+    font-family: system-ui, sans-serif; -webkit-user-select: none; user-select: none; }
+  #stick { position: absolute; left: max(18px, env(safe-area-inset-left));
+    bottom: max(18px, env(safe-area-inset-bottom)); width: 132px; height: 132px;
+    border-radius: 50%; background: rgba(20,24,30,.34);
+    border: 2px solid rgba(255,255,255,.28); pointer-events: auto; touch-action: none; }
+  #knob { position: absolute; left: 50%; top: 50%; width: 54px; height: 54px;
+    margin: -27px 0 0 -27px; border-radius: 50%; background: rgba(255,255,255,.72);
+    box-shadow: 0 2px 10px rgba(0,0,0,.4); transition: transform .04s linear; }
+  .tbtn { position: absolute; right: max(18px, env(safe-area-inset-right));
+    width: 74px; height: 74px; border-radius: 50%; pointer-events: auto;
+    display: flex; align-items: center; justify-content: center; font-size: 30px;
+    color: #fff; background: rgba(20,24,30,.42); border: 2px solid rgba(255,255,255,.3);
+    touch-action: none; -webkit-tap-highlight-color: transparent; }
+  .tbtn.on { background: rgba(90,180,255,.55); border-color: #cfe9ff; }
+  #bJump { bottom: calc(max(18px, env(safe-area-inset-bottom)) + 86px); }
+  #bDig  { bottom: max(18px, env(safe-area-inset-bottom)); right: calc(max(18px, env(safe-area-inset-right)) + 86px); }
+  #bPlace{ bottom: max(18px, env(safe-area-inset-bottom)); }
+  #bFly  { bottom: calc(max(18px, env(safe-area-inset-bottom)) + 172px); }
+  @media (max-height: 460px) {
+    #stick { width: 108px; height: 108px; }
+    .tbtn { width: 62px; height: 62px; font-size: 26px; }
+    #bJump { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 72px); }
+    #bFly  { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 144px); }
+    #bDig  { right: calc(max(12px, env(safe-area-inset-right)) + 72px); }
+  }`;
+  document.head.appendChild(css);
+
+  const ui = document.createElement('div');
+  ui.id = 'touchui';
+  ui.innerHTML = `
+    <div id="stick"><div id="knob"></div></div>
+    <div class="tbtn" id="bJump">⤒</div>
+    <div class="tbtn" id="bFly">✈</div>
+    <div class="tbtn" id="bDig">⛏</div>
+    <div class="tbtn" id="bPlace">▣</div>`;
+  document.body.appendChild(ui);
+
+  const stick = ui.querySelector('#stick');
+  const knob = ui.querySelector('#knob');
+
+  const setStick = (dx, dy, radius) => {
+    const m = Math.hypot(dx, dy) || 1;
+    const k = Math.min(1, m / radius);
+    const nx = (dx / m) * k, ny = (dy / m) * k;
+    knob.style.transform = `translate(${nx * radius * 0.62}px, ${ny * radius * 0.62}px)`;
+    stickVec = { x: nx, y: ny };
+  };
+
+  stick.addEventListener('touchstart', (e) => {
+    const t = e.changedTouches[0];
+    stickTouch = t.identifier;
+    const r = stick.getBoundingClientRect();
+    setStick(t.clientX - (r.left + r.width / 2), t.clientY - (r.top + r.height / 2), r.width / 2);
+    e.preventDefault();
+  }, { passive: false });
+  stick.addEventListener('touchmove', (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier !== stickTouch) continue;
+      const r = stick.getBoundingClientRect();
+      setStick(t.clientX - (r.left + r.width / 2), t.clientY - (r.top + r.height / 2), r.width / 2);
+    }
+    e.preventDefault();
+  }, { passive: false });
+  const endStick = (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier !== stickTouch) continue;
+      stickTouch = null;
+      stickVec = { x: 0, y: 0 };
+      knob.style.transform = 'translate(0,0)';
+    }
+  };
+  stick.addEventListener('touchend', endStick);
+  stick.addEventListener('touchcancel', endStick);
+
+  const hold = (id, on, off) => {
+    const el = ui.querySelector(id);
+    el.addEventListener('touchstart', (e) => { on(el); e.preventDefault(); }, { passive: false });
+    const up = (e) => { off(el); e.preventDefault(); };
+    el.addEventListener('touchend', up, { passive: false });
+    el.addEventListener('touchcancel', up, { passive: false });
+  };
+  hold('#bJump', (el) => { state.keys |= 16; el.classList.add('on'); },
+    (el) => { state.keys &= ~16; el.classList.remove('on'); });
+  hold('#bDig', (el) => { touchMine = true; el.classList.add('on'); },
+    (el) => { touchMine = false; el.classList.remove('on'); });
+  hold('#bPlace', (el) => { touchPlace = 1; el.classList.add('on'); },
+    (el) => { el.classList.remove('on'); });
+  ui.querySelector('#bFly').addEventListener('touchstart', (e) => {
+    flyPending = true;
+    ui.querySelector('#bFly').classList.toggle('on', !state.flying);
+    e.preventDefault();
+  }, { passive: false });
+}
+
+// Look with the right thumb; a quick tap digs the block under the crosshair.
+if (TOUCH) {
+  canvas.addEventListener('touchstart', (e) => {
+    for (const t of e.changedTouches) {
+      if (lookTouch === null) {
+        lookTouch = t.identifier;
+        touchLast = { x: t.clientX, y: t.clientY, t: performance.now(), moved: 0 };
+      }
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchmove', (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier !== lookTouch || !touchLast) continue;
+      const dx = t.clientX - touchLast.x, dy = t.clientY - touchLast.y;
+      mouseDx += dx * 1.7;
+      mouseDy += dy * 1.7;
+      touchLast.moved += Math.abs(dx) + Math.abs(dy);
+      touchLast.x = t.clientX;
+      touchLast.y = t.clientY;
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchend', (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier !== lookTouch) continue;
+      if (touchLast && touchLast.moved < 14 && performance.now() - touchLast.t < 260) {
+        state.mine = true;
+        setTimeout(() => { state.mine = false; }, 220);
+      }
+      lookTouch = null;
+      touchLast = null;
+    }
+  }, { passive: true });
+}
 
 // ── resize + adaptive quality ────────────────────────────────────────────────
 function resize() {
@@ -1054,6 +1180,15 @@ function frame(t) {
 
   let keys = state.keys;
   if (flyPending) { keys |= 128; flyPending = false; }
+  if (TOUCH) {
+    if (stickVec.y < -0.28) keys |= 1;
+    if (stickVec.y > 0.28) keys |= 2;
+    if (stickVec.x < -0.28) keys |= 4;
+    if (stickVec.x > 0.28) keys |= 8;
+    if (Math.hypot(stickVec.x, stickVec.y) > 0.93) keys |= 64;
+    state.mine = touchMine || state.mine;
+    if (touchPlace) { state.action = 1; touchPlace = 0; }
+  }
   const action = state.action;
   state.action = 0;
 
@@ -1142,6 +1277,24 @@ async function boot() {
 }
 
 // ── automation / test API ────────────────────────────────────────────────────
+if (TOUCH) {
+  buildTouchUi();
+  const hint = document.getElementById('hint');
+  if (hint) {
+    hint.textContent = 'Ziehen = umsehen · Stick = laufen · ⛏ halten = abbauen · ▣ = setzen · ✈ = fliegen';
+  }
+  // Phones get fewer pixels and a shorter view first; the adaptive quality
+  // controller raises both again if the device can afford it.
+  state.pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+  resize();
+  const waitHandle = setInterval(() => {
+    if (!state.handle) return;
+    clearInterval(waitHandle);
+    state.dist = 3;
+    api.blood_view_dist(state.handle, 3);
+  }, 120);
+}
+
 window.BC = {
   ready: false,
   seed: 0,
